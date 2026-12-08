@@ -109,6 +109,17 @@
           <button data-cam="close">Detalle</button>
         </div>
       </div>
+      <div class="navpad" id="navpad" role="group" aria-label="Cámara">
+        <button data-nav="in" title="Acercar (tecla +)"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button>
+        <button data-nav="out" title="Alejar (tecla −)"><svg viewBox="0 0 20 20"><path d="M4 10h12"/></svg></button>
+        <button data-nav="left" title="Girar a la izquierda"><svg viewBox="0 0 20 20"><path d="M15.5 13A6 6 0 1 1 14 5.5"/><path d="M14.5 2v4h-4"/></svg></button>
+        <button data-nav="right" title="Girar a la derecha"><svg viewBox="0 0 20 20"><path d="M4.5 13A6 6 0 1 0 6 5.5"/><path d="M5.5 2v4h4"/></svg></button>
+        <button data-nav="up" title="Ver desde más arriba"><svg viewBox="0 0 20 20"><path d="M5 12.5l5-5 5 5"/></svg></button>
+        <button data-nav="down" title="Ver más de frente"><svg viewBox="0 0 20 20"><path d="M5 7.5l5 5 5-5"/></svg></button>
+        <button data-nav="spin" title="Giro automático"><svg viewBox="0 0 20 20"><ellipse cx="10" cy="10" rx="7" ry="3"/><path d="M10 3v14"/><path d="M14 11.5l2.6.6-.8 2.4"/></svg></button>
+        <button data-nav="home" title="Restablecer la vista"><svg viewBox="0 0 20 20"><path d="M3 7V3h4M17 7V3h-4M3 13v4h4M17 13v4h-4"/><circle cx="10" cy="10" r="2"/></svg></button>
+      </div>
+      <div class="navhint" id="navhint"><span class="mouse">Arrastrar: girar · Rueda: zoom · Clic derecho: mover · Doble clic: centrar ahí</span><span class="touch">1 dedo: girar · 2 dedos: zoom y mover</span></div>
       <div class="partbar" id="partbar" hidden>
         <label>Plano <input id="foldSlider" type="range" min="0" max="1" step="0.001" value="1"> Formado</label>
         <label class="check" id="hlWrap"><input id="hl" type="checkbox" checked> Resaltar zonas de doblez</label>

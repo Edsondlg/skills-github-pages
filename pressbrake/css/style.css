@@ -58,6 +58,15 @@ input[type=number], .panel select { background: var(--panel2); color: var(--fg);
 .seg { display: flex; background: rgba(10, 13, 18, .78); border: 1px solid #2a323d; border-radius: 9px; overflow: hidden; }
 .seg button { background: none; border: 0; color: #b7c2cf; padding: 6px 10px; font: inherit; cursor: pointer; }
 .seg button.on { background: #e0262f; color: #fff; }
+.navpad { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 3; display: grid; grid-template-columns: repeat(2, 34px); gap: 4px; padding: 5px; background: rgba(10, 13, 18, .78); backdrop-filter: blur(6px); border: 1px solid #2a323d; border-radius: 11px; }
+.navpad button { width: 34px; height: 34px; display: grid; place-items: center; background: none; border: 1px solid transparent; border-radius: 7px; color: #b7c2cf; cursor: pointer; padding: 0; touch-action: none; }
+.navpad button:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+.navpad button:active { background: rgba(255, 255, 255, .16); }
+.navpad button.on { background: #e0262f; color: #fff; }
+.navpad svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.navhint { position: absolute; left: 12px; bottom: 10px; z-index: 3; font-size: 11px; color: #a9b4c2; background: rgba(10, 13, 18, .6); padding: 3px 8px; border-radius: 6px; pointer-events: none; max-width: calc(100% - 110px); }
+.navhint .touch { display: none; }
+@media (hover: none) { .navhint .mouse { display: none; } .navhint .touch { display: inline; } }
 .partbar { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); background: rgba(10, 13, 18, .82); border: 1px solid #2a323d; border-radius: 10px; padding: 8px 14px; display: flex; gap: 18px; align-items: center; color: #e8edf3; z-index: 3; flex-wrap: wrap; }
 .partbar label { display: flex; gap: 8px; align-items: center; }
 .partbar input[type=range] { width: 220px; accent-color: #e0262f; }
@@ -138,7 +147,7 @@ table.seq tr.note td { white-space: normal; color: var(--warn); font-size: 11px;
 }
 @media print {
   body { overflow: visible; background: #fff; color: #000; }
-  .topbar .actions, .panel.left, .transport, .viewbar, .partbar, .hud { display: none !important; }
+  .topbar .actions, .panel.left, .transport, .viewbar, .partbar, .hud, .navpad, .navhint { display: none !important; }
   .layout { display: block; }
   .viewport { height: 340px; }
   .panel.right { border: 0; overflow: visible; }

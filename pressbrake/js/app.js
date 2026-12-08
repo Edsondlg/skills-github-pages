@@ -59,6 +59,9 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.target.set(0, 80, 0);
 controls.maxPolarAngle = Math.PI * 0.53;
+controls.minDistance = 60;
+controls.maxDistance = 20000;
+controls.autoRotateSpeed = 2; // una vuelta en ~30 s
 
 // luces
 const hemi = new THREE.HemisphereLight('#dfe8f5', '#3a3530', 0.55);
@@ -85,8 +88,9 @@ scene.add(work, work.target);
 
 // piso
 const conc = concreteTextures();
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(24000, 24000), new THREE.MeshStandardMaterial({ map: conc.color, roughnessMap: conc.rough, roughness: 0.75, metalness: 0.0, color: '#b8b8b8' }));
-conc.color.repeat.set(30, 30); conc.rough.repeat.set(30, 30);
+// piso amplio: al alejar la cámara al máximo su borde queda dentro de la niebla
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(60000, 60000), new THREE.MeshStandardMaterial({ map: conc.color, roughnessMap: conc.rough, roughness: 0.75, metalness: 0.0, color: '#b8b8b8' }));
+conc.color.repeat.set(75, 75); conc.rough.repeat.set(75, 75);
 floor.rotation.x = -Math.PI / 2;
 floor.receiveShadow = true;
 scene.add(floor);
@@ -493,13 +497,13 @@ function setMode(mode) {
   inspect.visible = part;
   $('partbar').hidden = !part || !active();
   $('hud').hidden = part || !active();
+  $('navhint').hidden = !$('partbar').hidden;
   $('hlWrap').hidden = state.kind === 'tools';
   if (state.kind === 'tools') {
     tp.setVisible(active());
     if (part && active()) {
       tp.partView(state.fold, machine.floorY);
-      controls.target.set(150, machine.floorY + 800, 900);
-      camera.position.set(1250, machine.floorY + 1200, 2100);
+      placeCamera([1250, machine.floorY + 1200, 2100], [150, machine.floorY + 800, 900]);
     } else if (active()) setCamera('iso');
     return;
   }
@@ -507,9 +511,15 @@ function setMode(mode) {
   if (part && state.model) {
     partView();
     const r = Math.max(state.model.flatBBox.L, 120);
-    controls.target.set(0, machine.floorY + 780, 900);
-    camera.position.set(r * 1.4, machine.floorY + 780 + r * 1.2, 900 + r * 2.0);
+    placeCamera([r * 1.4, machine.floorY + 780 + r * 1.2, 900 + r * 2.0], [0, machine.floorY + 780, 900]);
   } else if (state.model) setCamera('iso');
+}
+
+/** Coloca la cámara; en pantallas angostas (celular) se aleja para que quepa lo mismo a lo ancho. */
+function placeCamera(p, t) {
+  const k = Math.max(1, 1.1 / camera.aspect);
+  controls.target.set(...t);
+  camera.position.set(t[0] + (p[0] - t[0]) * k, t[1] + (p[1] - t[1]) * k, t[2] + (p[2] - t[2]) * k);
 }
 
 function setCamera(v) {
@@ -528,9 +538,10 @@ function setCamera(v) {
       side: [[L / 2 + 750, 110, 120], [0, 30, 0]], close: [[L / 2 + 300, 190, 380], [L / 2 - 90, 25, 0]],
     });
   }
+  state.cam = v;
   if (state.mode === 'part') return;
   const [p, t] = views[v];
-  camera.position.set(...p); controls.target.set(...t);
+  placeCamera(p, t);
   document.querySelectorAll('#camSeg button').forEach((b) => b.classList.toggle('on', b.dataset.cam === v));
 }
 
@@ -1054,6 +1065,8 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Space') { e.preventDefault(); $('btnPlay').click(); }
   if (e.code === 'ArrowRight') jumpStep(1);
   if (e.code === 'ArrowLeft') jumpStep(-1);
+  if (e.key === '+' || e.key === '=') nav('in');
+  if (e.key === '-' || e.key === '_') nav('out');
 });
 $('btnCsv').addEventListener('click', () => {
   const { plan: p, model: m } = state;
@@ -1075,6 +1088,49 @@ $('btnCsv').addEventListener('click', () => {
 $('errClose').addEventListener('click', () => ($('errbox').hidden = true));
 $('csvClose').addEventListener('click', () => ($('csvbox').hidden = true));
 
+// ---------------- cámara: botones de zoom y giro, doble clic para centrar ----------------
+// pendientes por aplicar con suavizado: zoom (log de la escala), giro y inclinación (rad), desplazamiento del centro
+const camMove = { zoom: 0, yaw: 0, pitch: 0, pan: new THREE.Vector3() };
+const NAV = { in: ['zoom', -Math.log(1.3)], out: ['zoom', Math.log(1.3)], left: ['yaw', -Math.PI / 12], right: ['yaw', Math.PI / 12], up: ['pitch', -0.12], down: ['pitch', 0.12] };
+function nav(k) {
+  if (NAV[k]) { const [f, v] = NAV[k], lim = { zoom: 1.2, yaw: Math.PI / 2, pitch: 0.5 }[f]; camMove[f] = Math.min(lim, Math.max(-lim, camMove[f] + v)); return; }
+  if (k === 'spin') { controls.autoRotate = !controls.autoRotate; document.querySelector('#navpad [data-nav="spin"]').classList.toggle('on', controls.autoRotate); }
+  if (k === 'home') { camMove.zoom = camMove.yaw = camMove.pitch = 0; camMove.pan.set(0, 0, 0); if (state.mode === 'part') setMode('part'); else setCamera(state.cam || 'iso'); }
+}
+const camSph = new THREE.Spherical(), camOff = new THREE.Vector3(), camStep = new THREE.Vector3();
+function stepCamera(dt) {
+  const k = 1 - Math.exp(-dt * 10), m = camMove;
+  if (m.pan.lengthSq() > 1e-4) { camStep.copy(m.pan).multiplyScalar(k); controls.target.add(camStep); camera.position.add(camStep); m.pan.sub(camStep); } else m.pan.set(0, 0, 0);
+  if (!m.zoom && !m.yaw && !m.pitch) return;
+  const dz = m.zoom * k, dy = m.yaw * k, dp = m.pitch * k;
+  m.zoom -= dz; m.yaw -= dy; m.pitch -= dp;
+  for (const f of ['zoom', 'yaw', 'pitch']) if (Math.abs(m[f]) < 1e-4) m[f] = 0;
+  camSph.setFromVector3(camOff.copy(camera.position).sub(controls.target));
+  camSph.theta += dy;
+  camSph.phi = Math.min(controls.maxPolarAngle, Math.max(0.05, camSph.phi + dp));
+  camSph.radius = Math.min(controls.maxDistance, Math.max(controls.minDistance, camSph.radius * Math.exp(dz)));
+  camera.position.copy(controls.target).add(camOff.setFromSpherical(camSph));
+}
+document.querySelectorAll('#navpad button').forEach((b) => {
+  let delay = 0, rep = 0;
+  const stop = () => { clearTimeout(delay); clearInterval(rep); };
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); stop(); nav(b.dataset.nav);
+    if (NAV[b.dataset.nav]) delay = setTimeout(() => (rep = setInterval(() => nav(b.dataset.nav), 110)), 350); // mantener presionado = continuo
+  });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+});
+// doble clic sobre la lámina o una herramienta: ese punto pasa a ser el centro de giro y zoom
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+const shown = (o) => { for (; o; o = o.parent) if (!o.visible) return false; return true; };
+renderer.domElement.addEventListener('dblclick', (e) => {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const hit = ray.intersectObjects(scene.children, true).find((h) => h.object.isMesh && h.object !== floor && shown(h.object) && !(h.object.material.transparent && h.object.material.opacity < 0.5));
+  if (hit) camMove.pan.copy(hit.point).sub(controls.target);
+});
+
 // ---------------- bucle ----------------
 const clock = new THREE.Clock();
 function loop() {
@@ -1088,7 +1144,11 @@ function loop() {
     $('playhead').style.left = (state.t / state.timeline.total) * 100 + '%';
     $('clock').textContent = `${state.t.toFixed(1)} / ${state.timeline.total.toFixed(1)} s`;
   }
-  controls.update();
+  stepCamera(dt);
+  controls.update(dt);
+  // la niebla se recorre con la distancia para que al alejar no se pierda la máquina
+  const dist = camera.position.distanceTo(controls.target);
+  scene.fog.near = Math.max(9000, dist + 4000); scene.fog.far = Math.max(20000, dist + 15000);
   composer.render();
   requestAnimationFrame(loop);
 }

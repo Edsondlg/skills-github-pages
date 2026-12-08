@@ -14,6 +14,7 @@ Ejemplos directos: `?sample=bracket`, `?sample=canal`, `?sample=tray`.
 - **Tiempos:** carga, tope trasero, aproximación, doblado, descompresión, retorno, descarga; OEE.
 - **Costo por pieza:** material + merma, corte láser, doblado (máquina + operador), preparación prorrateada al lote, margen. Exporta CSV y reporte imprimible.
 - **Visualización 3D** (three.js, PBR, sombras, bloom): plegadora animada con trabe, punzón seccionado, matriz V, tope trasero, consola CNC en vivo; modo *Pieza / desarrollo* para ver plano ↔ formado.
+- **Cámara:** arrastrar para girar, rueda o pellizco para zoom (hasta ~20 m de distancia), clic derecho o dos dedos para mover, doble clic sobre una pieza o herramienta para girar alrededor de ese punto. Botones en pantalla: acercar/alejar (también teclas + y −), girar, inclinar, giro automático y restablecer la vista; en pantallas angostas las vistas predefinidas se alejan para que quepa lo mismo a lo ancho.
 
 ## Herramental propio (predoblez → U forming → O forming)
 Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en lugar de punzón/matriz V estándar.
