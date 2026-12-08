@@ -123,6 +123,11 @@
           <label>Largo lámina <span><input id="tp-L" type="number" step="1" min="1"> mm</span></label>
           <label>Espesor <span><input id="tp-T" type="number" step="0.05" min="0.1"> mm</span></label>
         </div>
+        <div class="tp-trb">
+          <label class="btn" title="Blank desarrollado en STEP; si tiene espesor variable (TRB) se simula cada zona con su espesor">Blank STEP (TRB)…<input id="tp-blankFile" type="file" accept=".step,.stp,.STEP,.STP" hidden></label>
+          <span id="tp-blankInfo" class="tp-trbinfo">Opcional: con un blank TRB se usan su ancho, largo y zonas de espesor.</span>
+          <button id="tp-blankClear" class="btn icon" title="Quitar blank STEP" hidden>✕</button>
+        </div>
         <p class="tp-sub">El material, las velocidades y los costos se toman del panel izquierdo.</p>
         <div id="tpOps"></div>
         <div class="tp-actions">

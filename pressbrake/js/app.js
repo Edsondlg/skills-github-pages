@@ -10,6 +10,7 @@ import { planProcess, placement, MATERIALS, DEFAULTS } from './process.js';
 import { PressBrake, concreteTextures, brushedTextures } from './machine.js';
 import { analyzeTooling } from './toolform.js';
 import { ToolProcess, TP_PH, TP_PHC } from './toolsim.js';
+import { analyzeBlank, trbZones, cssColor } from './trb.js';
 
 const OCCT_VER = '0.0.23';
 const OCCT_BASE = `https://cdn.jsdelivr.net/npm/occt-import-js@${OCCT_VER}/dist/`;
@@ -604,7 +605,7 @@ async function readToolStep(buf) {
   const occt = await loadOcct();
   const res = occt.ReadStepFile(new Uint8Array(buf), { linearDeflectionType: 'bounding_box_ratio', linearDeflection: 0.0004, angularDeflection: 0.15 });
   if (!res.success || !res.meshes.length) throw new Error('el archivo no contiene sólidos legibles');
-  return res.meshes.map((m) => ({ name: m.name, positions: new Float32Array(m.attributes.position.array), index: new Uint32Array(m.index.array) }));
+  return res.meshes.map((m) => ({ name: m.name, positions: new Float32Array(m.attributes.position.array), index: new Uint32Array(m.index.array), faces: m.brep_faces }));
 }
 
 function toolInfo(op) {
@@ -623,8 +624,13 @@ function toolInfo(op) {
 }
 
 function renderToolPanel() {
-  const T = state.tools;
+  const T = state.tools, trb = T.blank.trb;
   $('tp-W').value = T.blank.W; $('tp-L').value = T.blank.L; $('tp-T').value = T.blank.T;
+  ['tp-W', 'tp-L', 'tp-T'].forEach((id) => ($(id).disabled = !!trb));
+  $('tp-blankClear').hidden = !T.blank.file;
+  $('tp-blankInfo').innerHTML = !T.blank.file ? 'Opcional: con un blank TRB se usan su ancho, largo y zonas de espesor.'
+    : trb ? `<b>${T.blank.file}</b> · TRB ${trb.levels.map((l) => l.T.toFixed(1)).join(' / ')} mm (ancho ${trb.levels.map((l) => l.W.toFixed(1)).join(' / ')}) · ${zoneHtml(trb)}<br>Las herramientas que van por dentro de la lámina se alivian en las zonas gruesas.`
+      : `<b>${T.blank.file}</b> · espesor uniforme ${T.blank.T} mm`;
   const box = $('tpOps');
   box.innerHTML = '';
   T.ops.forEach((op, i) => {
@@ -673,6 +679,28 @@ function renderToolPanel() {
   $('tpRun').disabled = !T.ops.length || T.ops.some((o) => !isPre(o) && !o.tooling);
 }
 
+const zoneHtml = (trb) => trbZones(trb).map((z) => `<span class="zone"><i style="background:${cssColor(z.color)}"></i>${z.label} · ${z.len.toFixed(0)}</span>`).join('');
+const isTRB = (b) => !!(b.trb && b.trb.levels.length > 1);
+const blankLabel = (b) => (isTRB(b) ? `TRB ${b.trb.levels.map((l) => l.T.toFixed(1)).join('/')} × ${b.L} mm` : `${b.W} × ${b.L} × ${b.T} mm`);
+
+/** Blank desarrollado en STEP: ancho, largo y, si es TRB, zonas de espesor (con sus colores). */
+async function loadBlankStep(buf, fileName) {
+  try {
+    showLoading('Leyendo blank…');
+    const meshes = await readToolStep(buf);
+    showLoading('Detectando zonas de espesor…');
+    await new Promise((r) => setTimeout(r, 20));
+    const trb = analyzeBlank(meshes), r2 = (v) => Math.round(v * 100) / 100;
+    Object.assign(state.tools.blank, { W: r2(trb.Wmax), L: r2(trb.L), T: trb.Tmin, trb: trb.levels.length > 1 ? trb : null, file: fileName });
+  } catch (e) {
+    console.error(e);
+    showError('No se pudo leer el blank STEP: ' + e.message);
+  } finally {
+    showLoading(null);
+    renderToolPanel();
+  }
+}
+
 async function loadToolOp(i, buf, fileName) {
   const op = state.tools.ops[i];
   try {
@@ -695,11 +723,18 @@ async function loadToolOp(i, buf, fileName) {
 async function loadToolsDemo() {
   const man = state.toolsDemo;
   if (!man) return;
-  state.tools.blank = { ...state.tools.blank, ...(man.blank || {}) };
+  const { file: blankFile, ...blankDims } = man.blank || {};
+  state.tools.blank = { ...state.tools.blank, ...blankDims, trb: null, file: null };
   state.tools.ops = man.ops.map((o) => (o.kind === 'prebend'
     ? { kind: 'prebend', name: o.name || `Predoblez lado ${SIDE_NAME[o.side]}`, side: o.side === 'R' ? 'R' : 'L', dist: +o.dist || 25, angle: +o.angle || 20, radius: Math.max(0, +o.radius || 0) }
     : { name: o.name, file: null, tooling: null, coreSplit: !!o.coreSplit }));
   try {
+    if (blankFile) {
+      showLoading('Descargando blank…');
+      const r = await fetch(blankFile);
+      if (!r.ok) throw new Error(`${blankFile}: ${r.status}`);
+      await loadBlankStep(await r.arrayBuffer(), blankFile.split('/').pop());
+    }
     for (const [i, o] of man.ops.entries()) {
       if (o.kind === 'prebend') continue;
       showLoading(`Descargando herramental · ${o.name}…`);
@@ -715,6 +750,7 @@ async function loadToolsDemo() {
 
 function readBlankInputs() {
   const b = state.tools.blank;
+  if (b.trb) return; // medidas del blank STEP
   for (const k of ['W', 'L', 'T']) { const v = +$('tp-' + k).value; if (v > 0) b[k] = v; }
 }
 
@@ -726,7 +762,7 @@ function startTools() {
   if (partMesh) partMesh.visible = false;
   feedTable.scale.set(2, 1, 1);
   tp.setup(ops.map((o) => (isPre(o) ? { kind: 'prebend', name: o.name, side: o.side, dist: o.dist, angle: o.angle, radius: o.radius } : { name: o.name, tooling: o.tooling, coreSplit: !!o.coreSplit })), T.blank, machine);
-  state.name = `${ops.map((o) => o.name).join(' → ')} · lámina ${T.blank.W} × ${T.blank.L} × ${T.blank.T} mm`;
+  state.name = `${ops.map((o) => o.name).join(' → ')} · lámina ${blankLabel(T.blank)}`;
   $('hudYl').textContent = 'Trabe sobre cierre';
   replan();
   $('toolPanel').hidden = true;
@@ -818,7 +854,7 @@ function renderToolResults() {
   $('kTonsSub').textContent = `${((p.maxTons / cfg.machineTons) * 100).toFixed(1)}% de ${cfg.machineTons} t`;
   setLabel('kMass', 'Peso pieza');
   $('kMass').textContent = `${p.massKg.toFixed(2)} kg`;
-  $('kMassSub').textContent = `lámina ${B.W} × ${B.L} × ${B.T} mm`;
+  $('kMassSub').textContent = `lámina ${blankLabel(B)}`;
 
   const parts = [
     ['Material', p.cost.material, '#8d99a8'], ['Corte del blank', p.cost.cut, '#2ea8ff'],
@@ -831,26 +867,40 @@ function renderToolResults() {
     + `<tr><td><b>Total por pieza</b></td><td><b>${fmtMoney(p.cost.price)}</b></td></tr>`;
 
   $('hPart').textContent = 'Lámina y producto';
-  const rows = [['Material', mat.name], ['Lámina (blank)', `${B.W} × ${B.L} × ${B.T} mm`], ['Perímetro de corte', `${((2 * (B.W + B.L)) / 1000).toFixed(2)} m`]];
+  const lv = p.levels || [{ T: B.T, W: B.W }], trb = isTRB(B) ? B.trb : null;
+  const rows = [['Material', mat.name]];
+  if (trb) {
+    rows.push(['Lámina (blank TRB)', `${lv.map((l) => l.T.toFixed(1)).join(' / ')} mm · ancho ${lv.map((l) => l.W.toFixed(1)).join(' / ')} · largo ${B.L} mm${B.file ? ` · ${B.file}` : ''}`]);
+    rows.push(['Zonas a lo largo (mm)', zoneHtml(trb)]);
+    rows.push(['Herramental aliviado', `punzón de predoblez, punzón de la U y mandril: −${lv.slice(1).map((l) => l.dT.toFixed(1)).join(' / −')} mm en las zonas gruesas (transición a lo largo de la zona azul), pintados con el color de la zona · dados exteriores sin cambio`]);
+  } else rows.push(['Lámina (blank)', `${B.W} × ${B.L} × ${B.T} mm`]);
+  rows.push(['Perímetro de corte', `${((p.perimeter ?? 2 * (B.W + B.L)) / 1000).toFixed(2)} m`]);
   const deg = (r) => (r * 180) / Math.PI;
+  const tz = (i) => (trb ? ` (${lv[i].T.toFixed(1)} mm)` : '');
   for (const s of p.steps) {
-    const g = s.geom || {};
+    const zs = s.zones || [s], g = s.geom || {};
     if (s.type === 'P') {
       rows.push([s.name, `primeros ${g.dist} mm a ${g.angle}° (comando ${g.cmd.toFixed(1)}°) · ${g.punchR > 0 ? `punzón R${g.punchR}` : `radio natural R${g.radius.toFixed(1)}`} · V${g.V}`]);
-      rows.push([`${s.name} · zona`, `arco ${g.arc.toFixed(1)} mm (R int ${g.rFinal.toFixed(1)} tras recuperación) + ala recta ${(g.dist - g.arc).toFixed(1)} mm · tope a ${g.gauge.toFixed(1)} mm · penetración ${g.depth.toFixed(2)} mm`]);
+      rows.push([`${s.name} · zona${tz(0)}`, `arco ${g.arc.toFixed(1)} mm (R int ${g.rFinal.toFixed(1)} tras recuperación) + ala recta ${(g.dist - g.arc).toFixed(1)} mm · tope a ${g.gauge.toFixed(1)} mm · penetración ${g.depth.toFixed(2)} mm`]);
+      zs.slice(1).forEach((z, k) => {
+        const q = z.geom, l = lv[k + 1];
+        rows.push([`${s.name} · zona ${l.T.toFixed(1)} mm`, `${q.angle.toFixed(1)}° con la misma penetración · punzón aliviado R${q.punchR.toFixed(1)} · zona ${q.dist.toFixed(1)} mm desde su borde (borde ${l.inset.toFixed(2)} mm más adentro) · arco ${q.arc.toFixed(1)} mm (R int ${q.rFinal.toFixed(1)})`]);
+      });
     } else if (s.type === 'U') {
       const tl = s.tooling, P = tl.upper;
       const h = g.legTop - (P.cz - P.R - B.T);
       const w = 2 * (g.legX - P.cx) + B.T;
-      rows.push([`${s.name} · punzón / dado`, `R${g.punchR.toFixed(2)} / R${g.dieR.toFixed(2)} · holgura ${g.clearance.toFixed(2)} mm`]);
+      rows.push([`${s.name} · punzón / dado`, `R${g.punchR.toFixed(2)} / R${g.dieR.toFixed(2)} · holgura ${g.clearance.toFixed(2)} mm${zs.slice(1).map((z, k) => ` · zona ${lv[k + 1].T.toFixed(1)} mm: punzón aliviado R${z.geom.punchR.toFixed(2)}, holgura ${z.geom.clearance.toFixed(2)}`).join('')}`]);
       rows.push([`${s.name} · U formada`, `envolvente ${g.wrap.toFixed(1)}° · alto ${h.toFixed(1)} · ancho ${w.toFixed(1)} mm`]);
-      const fls = Object.values(s.flange || {});
-      if (fls.length) rows.push([`${s.name} · predoblez al salir`, fls.map((f) => `${SIDE_NAME[f.side].slice(0, 3)}. ${deg(f.phi0).toFixed(0)}° → ${deg(f.phiEnd).toFixed(1)}°`).join(' · ')]);
+      zs.forEach((z, k) => {
+        const fls = Object.values(z.flange || {});
+        if (fls.length) rows.push([`${s.name} · predoblez al salir${tz(k)}`, fls.map((f) => `${SIDE_NAME[f.side].slice(0, 3)}. ${deg(f.phi0).toFixed(1)}° → ${deg(f.phiEnd).toFixed(1)}°`).join(' · ')]);
+      });
     } else if (s.type === 'O') {
-      rows.push([`${s.name} · tubo`, `Ø ext ${g.OD.toFixed(2)} / Ø int ${g.ID.toFixed(2)} mm`]);
-      rows.push(['Costura cerrada en herramienta', `${g.seam.toFixed(2)} mm`]);
-      rows.push(['Costura tras recuperación elástica', `≈ ${g.seamSpring.toFixed(1)} mm (R medio ${g.springR.toFixed(2)})`]);
-      if (g.core) rows.push(['Mandril', `Ø${(2 * g.core.r).toFixed(2)} · holgura final ${g.coreClear.toFixed(2)} mm${g.coreEntry != null ? ` · al entrar ${g.coreEntry.toFixed(2)} mm` : ''}`]);
+      rows.push([`${s.name} · tubo`, `Ø ext ${g.OD.toFixed(2)} / Ø int ${zs.map((z, k) => `${z.geom.ID.toFixed(2)}${tz(k)}`).join(' · ')} mm`]);
+      rows.push(['Costura cerrada en herramienta', zs.map((z, k) => `${z.geom.seam.toFixed(2)} mm${tz(k)}`).join(' · ')]);
+      rows.push(['Costura tras recuperación elástica', zs.map((z, k) => `≈ ${z.geom.seamSpring.toFixed(1)} mm${tz(k)}`).join(' · ')]);
+      if (g.core) rows.push(['Mandril', zs.map((z, k) => `Ø${(2 * z.geom.core.r).toFixed(2)}${tz(k)} · holgura final ${z.geom.coreClear.toFixed(2)} mm${z.geom.coreEntry != null ? ` · al entrar ${z.geom.coreEntry.toFixed(2)} mm` : ''}`).join('<br>')]);
       if (g.core) rows.push(['Inserción del mandril', g.coreSplit ? `partido: 2 mitades de ${(g.core.length / 2).toFixed(0)} mm, una por cada extremo` : `completo (${g.core.length.toFixed(0)} mm) por un extremo`]);
     }
   }
@@ -871,7 +921,7 @@ function renderToolResults() {
   ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
   const w = [...p.warnings];
   $('warnings').innerHTML = w.length ? `<div class="warn"><b>Observaciones</b><ul>${w.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : '';
-  $('fineNote').textContent = 'Estimaciones de ingeniería: sección en deformación plana extruida a lo largo; predoblez por doblado al aire con radio del punzón (recuperación de Gardiner; el punzón de la U lo plancha si choca con el ala); fuerza de la U por doblado al aire con factor de envolvente, fuerza del cierre O por articulaciones plásticas (más compresión si la lámina excede la cavidad); recuperación elástica del anillo por Gardiner. Valida contra tu prensa y la simulación de AutoForm.';
+  $('fineNote').textContent = 'Estimaciones de ingeniería: sección en deformación plana extruida a lo largo; predoblez por doblado al aire con radio del punzón (recuperación de Gardiner; el punzón de la U lo plancha si choca con el ala); fuerza de la U por doblado al aire con factor de envolvente, fuerza del cierre O por articulaciones plásticas (más compresión si la lámina excede la cavidad); recuperación elástica del anillo por Gardiner. Blank TRB: cada espesor se calcula como sección propia con el herramental interior aliviado (mismo Ø exterior) y la misma carrera; las fuerzas se suman por el largo de cada zona. Valida contra tu prensa y la simulación de AutoForm.';
   document.querySelectorAll('[data-cur]').forEach((el) => (el.textContent = `${cfg.currency}${el.textContent.replace(/^[A-Z]{3}/, '')}`));
 }
 
@@ -880,9 +930,10 @@ function toolCsvLines() {
   const lines = [['op', 'nombre', 'tipo', 'carrera_mm', 'fuerza_t', 't_carga', 't_mandril', 't_aprox', 't_formado', 't_descomp', 't_retorno', 't_descarga', 't_total']];
   p.steps.forEach((s, i) => lines.push([i + 1, s.name, s.type, s.form.stroke.toFixed(2), s.force.toFixed(2), ...['load', 'core', 'approach', 'form', 'dwell', 'ret', 'unload', 'total'].map((k) => s.t[k].toFixed(2))]));
   lines.push([]);
-  lines.push(['lamina_mm', `${B.W}x${B.L}x${B.T}`]); lines.push(['material', state.cfg.material]); lines.push(['masa_kg', p.massKg.toFixed(3)]);
+  lines.push(['lamina_mm', isTRB(B) ? `TRB ${B.trb.levels.map((l) => `${l.T}(${l.W})`).join('/')}x${B.L}` : `${B.W}x${B.L}x${B.T}`]); lines.push(['material', state.cfg.material]); lines.push(['masa_kg', p.massKg.toFixed(3)]);
+  if (isTRB(B)) B.trb.segs.forEach((g, i) => lines.push([`zona_${i + 1}`, `${g.s0.toFixed(1)}-${g.s1.toFixed(1)} mm`, `${g.T0.toFixed(2)}-${g.T1.toFixed(2)} mm`]));
   const o = p.steps.find((s) => s.type === 'O');
-  if (o) { lines.push(['diam_ext_mm', o.geom.OD.toFixed(2)]); lines.push(['diam_int_mm', o.geom.ID.toFixed(2)]); lines.push(['costura_mm', o.geom.seam.toFixed(2)]); lines.push(['costura_recuperacion_mm', o.geom.seamSpring.toFixed(2)]); }
+  if (o) { lines.push(['diam_ext_mm', o.geom.OD.toFixed(2)]); lines.push(['diam_int_mm', (o.zones || [o]).map((z) => z.geom.ID.toFixed(2)).join('/')]); lines.push(['costura_mm', o.geom.seam.toFixed(2)]); lines.push(['costura_recuperacion_mm', o.geom.seamSpring.toFixed(2)]); }
   lines.push(['ciclo_s', p.cycle.toFixed(2)]); lines.push(['piezas_hora', p.piecesPerHour.toFixed(1)]);
   for (const [k, v] of Object.entries(p.cost)) lines.push([`costo_${k}`, v.toFixed(4)]);
   lines.push(['moneda', state.cfg.currency]);
@@ -902,6 +953,11 @@ $('tpAddPre').addEventListener('click', () => {
 $('tpDemo').addEventListener('click', () => { $('toolPanel').hidden = true; loadToolsDemo(); });
 $('tpRun').addEventListener('click', startTools);
 ['tp-W', 'tp-L', 'tp-T'].forEach((id) => $(id).addEventListener('change', readBlankInputs));
+$('tp-blankFile').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (f) await loadBlankStep(await f.arrayBuffer(), f.name);
+});
+$('tp-blankClear').addEventListener('click', () => { Object.assign(state.tools.blank, { trb: null, file: null }); renderToolPanel(); });
 
 // ---------------- parámetros ----------------
 const sel = $('p-material');

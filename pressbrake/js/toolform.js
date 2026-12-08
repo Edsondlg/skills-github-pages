@@ -444,12 +444,8 @@ const MATPROPS = {
 const SIDE = { L: 'izquierdo', R: 'derecho' };
 const gardiner = (R, T, Sy, E) => { const x = (R * Sy) / (E * T); return R / (4 * x ** 3 - 3 * x + 1); };
 
-/**
- * ops: en orden; cada una es {name, tooling: analyzeTooling(...), coreSplit?} (herramental propio: U o cierre O)
- * o {name, kind: 'prebend', side: 'L'|'R', dist, angle} (predoblez del ala en plegadora con herramental estándar).
- * blank {W, L, T}; mat {Rm, rho, price, springback, key}; cfg (tiempos y costos).
- */
-export function planToolProcess(ops, blank, mat, cfg) {
+/** Plan de una lámina de espesor uniforme. blank {W, L, T}; mat {Rm, rho, price, springback, key}; cfg (tiempos y costos). */
+function planSingle(ops, blank, mat, cfg) {
   const { W, L, T } = blank;
   const warnings = [];
   const props = MATPROPS[mat.key] || MATPROPS['acero-cr'];
@@ -457,13 +453,13 @@ export function planToolProcess(ops, blank, mat, cfg) {
   let prev = null; // curvatura de las medias secciones {L, R} de la operación anterior
   const fl = { L: null, R: null }; // alas predobladas {dist, phi°}
   const steps = [];
-  const typeOf = (op) => (op ? (op.kind === 'prebend' ? 'P' : op.tooling?.type) : null);
   for (const [k, op] of ops.entries()) {
     const tl = op.kind === 'prebend' ? null : op.tooling;
     const st = { k, name: op.name, type: typeOf(op), tooling: tl, notes: [] };
     if (tl && tl.toolLength < L) st.notes.push(`Herramental de ${tl.toolLength.toFixed(0)} mm más corto que la lámina (${L} mm).`);
     if (st.type === 'P') {
-      const side = op.side === 'R' ? 'R' : 'L', dist = +op.dist, ang = +op.angle, Rp = Math.max(0, +op.radius || 0);
+      const side = op.side === 'R' ? 'R' : 'L', ang = +op.angle, Rp = Math.max(0, +op.radius || 0);
+      let dist = +op.dist;
       // recuperación elástica: Gardiner con el radio de doblez (mínimo la regla práctica del material, proporcional al ángulo)
       const geomFor = (V) => {
         const natR = 0.156 * V, rIn = Math.max(Rp, natR), rm = rIn + T / 2;
@@ -471,12 +467,27 @@ export function planToolProcess(ops, blank, mat, cfg) {
         const arc = rm * rad(cmd); // zona curva (fibra media): fija al soltar, el radio abre
         return { V, natR, rIn, rm, cmd, arc, gauge: dist - arc / 2 }; // gauge: del borde al eje del punzón (tope)
       };
-      let gv = geomFor(chooseV(T, cfg.vFactor));
-      gv = geomFor(prebendV(T, cfg.vFactor, gv.gauge));
+      let gv, ang2 = ang;
+      if (op.forceV) {
+        // zona de otro espesor (TRB): misma V y misma penetración de la trabe que la zona de referencia; el punzón
+        // aliviado conserva el radio exterior, así que el ángulo bajo carga resulta de la penetración y la
+        // recuperación elástica de este espesor
+        const V = op.forceV, natR = 0.156 * V, rIn = Math.max(Rp, natR), rm = rIn + T / 2;
+        let lo = 0, hi = Math.PI / 2;
+        for (let i = 0; i < 50; i++) { const m = (lo + hi) / 2; if (bendDepth(V, T, rm, m) < op.forceDepth) lo = m; else hi = m; }
+        const cmd = deg(2 * lo), k = 1 + Math.max(gardiner(rm, T, Sy, E) / rm - 1, (mat.springback ?? 1) / 90);
+        ang2 = cmd / k;
+        const arc = rm * rad(cmd);
+        gv = { V, natR, rIn, rm, cmd, arc, gauge: op.forceGauge, dist: op.forceGauge + arc / 2 };
+      } else {
+        gv = geomFor(chooseV(T, cfg.vFactor));
+        gv = geomFor(prebendV(T, cfg.vFactor, gv.gauge));
+      }
       const { V, natR, rIn, rm, cmd, arc, gauge } = gv;
-      const depth = bendDepth(V, T, rm, rad(cmd) / 2);
+      const depth = op.forceV ? op.forceDepth : bendDepth(V, T, rm, rad(cmd) / 2);
+      if (gv.dist != null) dist = Math.round(gv.dist * 100) / 100;
       st.side = side;
-      st.geom = { side, dist, angle: ang, cmd, V, depth, natR, radius: rIn, punchR: Rp, rFinal: arc / rad(ang) - T / 2, arc, gauge, punchAngle: cfg.punchAngle };
+      st.geom = { side, dist, angle: Math.round(ang2 * 100) / 100, cmd, V, depth, natR, radius: rIn, punchR: Rp, rFinal: arc / rad(ang2) - T / 2, arc, gauge, punchAngle: cfg.punchAngle };
       st.form = { stroke: depth + 2, open: depth + 2 + cfg.approachMm };
       st.force = tonnage(mat.Rm, T, V, L);
       st.flBefore = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
@@ -486,11 +497,11 @@ export function planToolProcess(ops, blank, mat, cfg) {
       else {
         if (gauge < 0.7 * V) st.notes.push(`Ala de ${gauge.toFixed(0)} mm corta para V${V} (mínimo ≈ ${(0.7 * V).toFixed(0)} mm).`);
         const f = fl[side];
-        fl[side] = f && Math.abs(f.dist - dist) < 0.5 ? { dist, phi: f.phi + ang, arc: f.arc + arc } : { dist, phi: ang, arc };
+        fl[side] = f && Math.abs(f.dist - dist) < 0.5 ? { dist, phi: f.phi + ang2, arc: f.arc + arc } : { dist, phi: ang2, arc };
         if (f && Math.abs(f.dist - dist) >= 0.5) st.notes.push(`Ya había un predoblez del lado ${SIDE[side]} en ${f.dist} mm; se reemplaza.`);
       }
       st.flAfter = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
-      st.final = prebendSection(W, T, st.flBefore, side, gauge, rad(ang), V, arc);
+      st.final = prebendSection(W, T, st.flBefore, side, gauge, rad(ang2), V, arc);
     } else if (st.type === 'U') {
       if (prev) st.notes.push('La operación U espera lámina plana; se ignora la forma previa.');
       const P = tl.upper, D = tl.lower;
@@ -596,40 +607,129 @@ export function planToolProcess(ops, blank, mat, cfg) {
       st.notes.push('No se reconoció el tipo de operación (se esperan predoblez, U o cierre O).');
       st.force = 0; st.form = { stroke: 0, open: 60 };
     }
-    // tiempos
-    const prevType = k > 0 ? steps[k - 1].type : null, nextType = typeOf(ops[k + 1]);
-    const t = {};
-    t.load = k === 0 ? cfg.load * 1.6 : st.type === 'P' && prevType === 'P' ? cfg.rotate * 1.5 : cfg.load * 1.3; // lámina larga; entre predobleces se gira 180°
-    const coreLen = tl?.core ? (op.coreSplit ? tl.core.length / 2 : tl.core.length) : 0;
-    t.core = st.type === 'O' && tl.core ? 2 * (1.5 + (coreLen + 100) / 250) : 0; // entrar + salir (las dos mitades a la vez)
-    t.approach = Math.max(0, st.form.open - st.form.stroke) / cfg.vFast;
-    t.form = st.form.stroke / cfg.vBend;
-    t.dwell = st.type === 'P' ? cfg.dwell : cfg.dwell + 0.5;
-    t.ret = st.form.open / cfg.vReturn;
-    t.unload = st.type === 'P' && nextType === 'P' ? 0 : k === ops.length - 1 ? cfg.unload * 1.5 : cfg.unload;
-    t.total = t.load + t.core + t.approach + t.form + t.dwell + t.ret + t.unload;
-    st.t = t;
-    if (st.force > cfg.machineTons) warnings.push(`${st.name}: fuerza estimada ${st.force.toFixed(1)} t excede la capacidad de ${cfg.machineTons} t.`);
+    st.t = stepTimes(k, st, ops, steps, cfg);
     steps.push(st);
   }
+  return finishPlan(steps, ops, warnings, { volume: W * L * T, perimeter: 2 * (W + L) }, mat, cfg);
+}
+
+const typeOf = (op) => (op ? (op.kind === 'prebend' ? 'P' : op.tooling?.type) : null);
+
+/** Tiempos de una operación (s): carga, mandril, aproximación, formado, descompresión, retorno, descarga. */
+function stepTimes(k, st, ops, steps, cfg) {
+  const op = ops[k], tl = st.tooling;
+  const prevType = k > 0 ? steps[k - 1].type : null, nextType = typeOf(ops[k + 1]);
+  const t = {};
+  t.load = k === 0 ? cfg.load * 1.6 : st.type === 'P' && prevType === 'P' ? cfg.rotate * 1.5 : cfg.load * 1.3; // lámina larga; entre predobleces se gira 180°
+  const coreLen = tl?.core ? (op.coreSplit ? tl.core.length / 2 : tl.core.length) : 0;
+  t.core = st.type === 'O' && tl.core ? 2 * (1.5 + (coreLen + 100) / 250) : 0; // entrar + salir (las dos mitades a la vez)
+  t.approach = Math.max(0, st.form.open - st.form.stroke) / cfg.vFast;
+  t.form = st.form.stroke / cfg.vBend;
+  t.dwell = st.type === 'P' ? cfg.dwell : cfg.dwell + 0.5;
+  t.ret = st.form.open / cfg.vReturn;
+  t.unload = st.type === 'P' && nextType === 'P' ? 0 : k === ops.length - 1 ? cfg.unload * 1.5 : cfg.unload;
+  t.total = t.load + t.core + t.approach + t.form + t.dwell + t.ret + t.unload;
+  return t;
+}
+
+/** Ciclo, preparaciones y costos. geo = {volume mm³, perimeter mm} del blank. */
+function finishPlan(steps, ops, warnings, geo, mat, cfg) {
+  for (const st of steps) if (st.force > cfg.machineTons) warnings.push(`${st.name}: fuerza estimada ${st.force.toFixed(1)} t excede la capacidad de ${cfg.machineTons} t.`);
   // preparaciones: cada herramental propio es una; los predobleces comparten punzón y matriz estándar
   const setups = new Set(steps.map((s) => (s.type === 'P' ? 'std' : `op${s.k}`))).size;
   const cycleRaw = steps.reduce((a, s) => a + s.t.total, 0);
   const cycle = cycleRaw / (cfg.efficiency / 100);
-  const blankMassKg = (W * L * T / 1e6) * mat.rho; // mm³ → dm³(L) * kg/L
+  const blankMassKg = (geo.volume / 1e6) * mat.rho; // mm³ → dm³(L) * kg/L
   const materialCost = blankMassKg * (1 + cfg.scrap / 100) * (cfg.matPrice ?? mat.price);
-  const cutCost = cfg.includeCut ? ((2 * (W + L)) / 1000) * cfg.cutPerM : 0;
+  const cutCost = cfg.includeCut ? (geo.perimeter / 1000) * cfg.cutPerM : 0;
   const rateH = cfg.machineRate + cfg.operatorRate;
   const formCost = (cycle / 3600) * rateH;
   const setupCost = ((cfg.setupMin * setups) / 60) * rateH / Math.max(1, cfg.batch);
   const subtotal = materialCost + cutCost + formCost + setupCost;
   const price = subtotal * (1 + cfg.margin / 100);
   return {
-    steps, setups, warnings: [...ops.flatMap((o) => o.tooling?.warnings || []), ...warnings], cycleRaw, cycle,
+    steps, setups, warnings: [...new Set([...ops.flatMap((o) => o.tooling?.warnings || []), ...warnings])], cycleRaw, cycle,
     piecesPerHour: cycle > 0 ? 3600 / cycle : 0, maxTons: Math.max(0, ...steps.map((s) => s.force)),
-    blankMassKg, massKg: blankMassKg,
+    blankMassKg, massKg: blankMassKg, perimeter: geo.perimeter,
     cost: { material: materialCost, cut: cutCost, bend: formCost, setup: setupCost, subtotal, price, batchTotal: price * cfg.batch, batchHours: (cfg.setupMin * setups) / 60 + (cycle * cfg.batch) / 3600 },
   };
+}
+
+// ---------- lámina de espesor variable (TRB) ----------
+/**
+ * Herramental aliviado dT mm para una zona más gruesa: las herramientas que van por dentro de la lámina (punzón de
+ * la U, mandril) se reducen dT para que el diámetro exterior se conserve; las de afuera (dados) no cambian.
+ */
+export function relieveTooling(tl, dT) {
+  if (!tl || !(dT > 1e-9)) return tl;
+  const out = { ...tl, relief: dT };
+  if (tl.type === 'U' && tl.upper) {
+    const P = tl.upper;
+    out.upper = { ...P, env: erodeEnv(P.env, dT), zmin: P.zmin + dT, R: P.R - dT };
+  }
+  if (tl.core) out.core = { ...tl.core, r: tl.core.r - dT };
+  return out;
+}
+/** Contorno inferior (envolvente mínima) del sólido erosionado r mm: desplaza la superficie hacia dentro. */
+function erodeEnv(env, r) {
+  const n = env.z.length, k = Math.ceil(r / env.step), z = new Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    let best = -Infinity, ok = true;
+    for (let j = -k; j <= k && ok; j++) {
+      const u = j * env.step;
+      if (Math.abs(u) > r + 1e-9) continue;
+      const zz = env.z[i + j];
+      if (!Number.isFinite(zz)) ok = false;
+      else best = Math.max(best, zz + Math.sqrt(Math.max(0, r * r - u * u)));
+    }
+    if (ok) z[i] = best;
+  }
+  return { ...env, z };
+}
+
+/**
+ * Proceso sobre un blank TRB (blank.trb = analyzeBlank(...)): cada nivel de espesor se calcula como sección propia
+ * (ancho del nivel, herramental interior aliviado T − Tmín) con la misma carrera de la trabe; las fuerzas se suman
+ * por el largo equivalente de cada nivel y los tiempos usan la carrera mayor.
+ */
+function planTRB(ops, blank, mat, cfg) {
+  const trb = blank.trb, lv = trb.levels, ref = lv[0], L = blank.L;
+  const plans = [planSingle(ops, { W: ref.W, L, T: ref.T }, mat, cfg)];
+  for (let i = 1; i < lv.length; i++) {
+    const dT = lv[i].T - ref.T, inset = (ref.W - lv[i].W) / 2;
+    const opsI = ops.map((op, k) => {
+      if (op.kind !== 'prebend') return { ...op, tooling: relieveTooling(op.tooling, dT) };
+      const g = plans[0].steps[k].geom;
+      return { ...op, radius: op.radius > 0 ? Math.max(0, op.radius - dT) : 0, forceV: g.V, forceDepth: g.depth, forceGauge: g.gauge - inset };
+    });
+    plans.push(planSingle(opsI, { W: lv[i].W, L, T: lv[i].T }, mat, cfg));
+  }
+  const wsum = lv.reduce((a, l) => a + l.w, 0) || 1;
+  const zoneNote = (n, T) => (n.startsWith('✓ ') ? `✓ Zona ${T} mm: ${n.slice(2)}` : `Zona ${T} mm: ${n}`);
+  const steps = plans[0].steps.map((s0, k) => {
+    const zones = plans.map((p) => p.steps[k]);
+    const st = { ...s0, zones, notes: [...s0.notes] };
+    st.force = zones.reduce((a, z, i) => a + (z.force * lv[i].w) / wsum, 0);
+    st.form = { stroke: Math.max(...zones.map((z) => z.form.stroke)), open: Math.max(...zones.map((z) => z.form.open)) };
+    zones.slice(1).forEach((z, i) => z.notes.forEach((n) => { if (!s0.notes.includes(n)) st.notes.push(zoneNote(n, lv[i + 1].T)); }));
+    return st;
+  });
+  steps.forEach((st, k) => (st.t = stepTimes(k, st, ops, steps, cfg)));
+  const warnings = [...plans[0].warnings.filter((w) => !w.includes('excede la capacidad'))];
+  plans.slice(1).forEach((p, i) => p.warnings.forEach((w) => { if (!w.includes('excede la capacidad') && !warnings.includes(w)) warnings.push(`Zona ${lv[i + 1].T} mm — ${w}`); }));
+  const plan = finishPlan(steps, [], warnings, { volume: trb.volume, perimeter: trb.perimeter }, mat, cfg);
+  plan.levels = lv.map((l, i) => ({ ...l, plan: plans[i], dT: l.T - ref.T, inset: (ref.W - l.W) / 2 }));
+  plan.trb = trb;
+  return plan;
+}
+
+/**
+ * ops: en orden; cada una es {name, tooling: analyzeTooling(...), coreSplit?} (herramental propio: U o cierre O)
+ * o {name, kind: 'prebend', side: 'L'|'R', dist, angle, radius} (predoblez en plegadora con herramental estándar).
+ * blank {W, L, T, trb?}; con trb (blank de espesor variable) se calcula cada nivel de espesor.
+ */
+export function planToolProcess(ops, blank, mat, cfg) {
+  return blank.trb && blank.trb.levels.length > 1 ? planTRB(ops, blank, mat, cfg) : planSingle(ops, blank, mat, cfg);
 }
 
 function tonsAirBend(Rm, T, V, Lmm) { return (1.42 * (Rm / 9.81) * T * T / V) * (Lmm / 1000); }

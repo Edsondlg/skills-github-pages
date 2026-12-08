@@ -17,7 +17,12 @@ Ejemplos directos: `?sample=bracket`, `?sample=canal`, `?sample=tray`.
 
 ## Herramental propio (predoblez → U forming → O forming)
 Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en lugar de punzón/matriz V estándar.
-1. Captura ancho, largo y espesor de la lámina (blank).
+1. Captura ancho, largo y espesor de la lámina (blank), o carga el **blank desarrollado en STEP**. Si el blank es
+   **TRB** (espesor variable a lo largo, p. ej. 3.5 → 5 → 3.5 mm), se detectan las zonas, su ancho y sus colores del
+   STEP; cada espesor se simula como sección propia con la misma carrera de la prensa. Las herramientas que van por
+   dentro de la lámina (punzón del predoblez, punzón de la U y mandril) se **alivian** lo que la zona es más gruesa
+   (transición lineal donde cambia el espesor) para conservar el Ø exterior, y en 3D se pintan con el color de la
+   zona, igual que la lámina; los dados exteriores no cambian. Se toma como referencia el espesor menor.
 2. **+ Predoblez** (opcional): predoblez del borde en la plegadora con punzón estándar y matriz V:
    lado, **zona** (los primeros N mm desde el borde: arco + ala recta), ángulo y **radio del punzón** (0 = punzón
    agudo, radio natural ≈ 0.156·V; p. ej. R22 para un predoblez de radio grande). La V se elige para que el ala quede
@@ -36,10 +41,11 @@ Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en
 Resultados: carrera y fuerza por operación, ángulo del predoblez antes y después de la U (si la zona predoblada choca con el cuerpo
 del punzón al envolver, se plancha y se reporta la zona máxima desde el borde que lo conservaría), diámetro exterior/interior,
 costura cerrada y tras recuperación elástica, holgura del mandril (final y al entrar en la U), ciclo, piezas/hora y
-costo por pieza. La sección se calcula en deformación plana (2D) y se extruye a lo largo.
+costo por pieza (con TRB: ángulo, Ø interior, costura y holgura del mandril por zona; fuerza sumada por el largo de cada
+zona; masa y perímetro reales del blank). La sección se calcula en deformación plana (2D) y se extruye a lo largo.
 Si existe `samples/tools/manifest.json` (no se versiona: herramental de clientes) se ofrece como ejemplo y puede abrirse al inicio:
 ```json
-{ "autostart": true, "blank": { "W": 245, "L": 1215, "T": 3.5 },
+{ "autostart": true, "blank": { "W": 246.1, "L": 1215, "T": 3.5, "file": "samples/tools/TRB_blank.step" },
   "ops": [ { "name": "Predoblez izq.", "kind": "prebend", "side": "L", "dist": 25, "angle": 20, "radius": 22 },
            { "name": "Predoblez der.", "kind": "prebend", "side": "R", "dist": 25, "angle": 20, "radius": 22 },
            { "name": "U forming", "file": "samples/tools/U.stp" },
@@ -57,4 +63,5 @@ cd pressbrake && npm install && npm test
 ```
 Valida espesor, número de dobleces, barrenos, desdoblado plano exacto y secuencia sin colisiones en las piezas de `samples/`,
 y la detección de herramental U/O, la cinemática de la sección, el predoblez (sección al aire, planchado por el punzón de la U)
-y el plan predoblez → U → O con mandril partido sobre herramental sintético.
+y el plan predoblez → U → O con mandril partido sobre herramental sintético; el análisis de un blank TRB y el proceso
+por zona de espesor con herramental interior aliviado.

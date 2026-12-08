@@ -1,6 +1,7 @@
 // Modelo 3D procedural de una plegadora CNC (unidades: mm).
 // X = largo de la cama, Y = vertical, Z = hacia el operador (+) / tope trasero (−).
 import * as THREE from 'three';
+import { reliefGeometry, reliefField } from './relief.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 // ---------- texturas procedurales ----------
@@ -385,8 +386,11 @@ export class PressBrake {
     this.beacon = beacon;
   }
 
-  /** Coloca punzón y matriz para V y largo de doblez dados (noseR > 0: punzón de radio). */
-  setTools(V, length, noseR = 0) {
+  /**
+   * Coloca punzón y matriz para V y largo de doblez dados (noseR > 0: punzón de radio). relief (lámina de espesor
+   * variable): {dT(x), color(x), breaks, mat} — la nariz del punzón se alivia dT(x) y se pinta por zona.
+   */
+  setTools(V, length, noseR = 0, relief = null) {
     const M = this.mat, c = this.cfg;
     c.V = V;
     this.toolGroup.clear();
@@ -401,6 +405,19 @@ export class PressBrake {
     for (const s of segs) {
       const m = extrudeX(pshape, s - 0.4, M.tool);
       m.position.x = x + s / 2;
+      if (relief) {
+        // nariz: radial hacia el centro del radio; costados: hacia el eje, atenuado 15 mm arriba del centro
+        const x0 = m.position.x, yc = noseR > 0 ? noseR : 2;
+        const cuts = relief.breaks.map((b) => b - x0).filter((b) => Math.abs(b) < s / 2).map((b) => [0, b]);
+        const g = m.geometry;
+        m.geometry = reliefGeometry(g, {
+          cuts: [...cuts, [1, yc], [1, yc + 15]],
+          disp: reliefField({ yc, zc: 0, dT: (xl) => relief.dT(xl + x0), y1: yc, y2: yc + 15 }),
+          color: (xl) => relief.color(xl + x0),
+        });
+        g.dispose();
+        m.material = relief.mat;
+      }
       this.toolGroup.add(m);
       x += s;
     }
