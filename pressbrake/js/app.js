@@ -6,7 +6,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { analyzeSheetMetal, deformPositions } from './sheetmetal.js';
-import { planProcess, placement, MATERIALS, DEFAULTS } from './process.js';
+import { planProcess, placement, chooseV, MATERIALS, DEFAULTS } from './process.js';
 import { PressBrake, concreteTextures, brushedTextures } from './machine.js';
 import { analyzeTooling } from './toolform.js';
 import { ToolProcess, TP_PH, TP_PHC } from './toolsim.js';
@@ -26,7 +26,11 @@ const state = {
   kind: 'part', tplan: null,
   tools: {
     blank: { W: 245, L: 1215, T: 3.5 },
-    ops: [{ name: 'U forming', file: null, tooling: null }, { name: 'O forming', file: null, tooling: null }],
+    ops: [
+      { kind: 'prebend', name: 'Predoblez lado izquierdo', side: 'L', dist: 60, angle: 20 },
+      { kind: 'prebend', name: 'Predoblez lado derecho', side: 'R', dist: 60, angle: 20 },
+      { name: 'U forming', file: null, tooling: null }, { name: 'O forming', file: null, tooling: null, coreSplit: true },
+    ],
   },
   toolsDemo: null,
 };
@@ -592,7 +596,9 @@ function renderResults() {
 
 // ---------------- proceso con herramental propio ----------------
 const ROLE = { lower: 'dado inf.', upper: 'superior', core: 'mandril' };
-const TYPE_NAME = { U: 'formado U', O: 'cierre O', desconocido: 'no reconocido' };
+const TYPE_NAME = { P: 'predoblez', U: 'formado U', O: 'cierre O', desconocido: 'no reconocido' };
+const SIDE_NAME = { L: 'izquierdo', R: 'derecho' };
+const isPre = (o) => o.kind === 'prebend';
 
 async function readToolStep(buf) {
   const occt = await loadOcct();
@@ -602,6 +608,10 @@ async function readToolStep(buf) {
 }
 
 function toolInfo(op) {
+  if (isPre(op)) {
+    const V = chooseV(state.tools.blank.T, state.cfg.vFactor);
+    return `Predoblez en plegadora con punzón ${state.cfg.punchAngle}° y matriz V${V} estándar: ala de <b>${op.dist} mm</b> del lado ${SIDE_NAME[op.side]} a <b>${op.angle}°</b> (hacia el mismo lado que la U).`;
+  }
   if (op.error) return `<span class="bad">⚠ ${op.error}</span>`;
   if (!op.tooling) return 'Sin archivo: carga el STEP de herramientas de esta operación.';
   const t = op.tooling;
@@ -620,6 +630,24 @@ function renderToolPanel() {
   T.ops.forEach((op, i) => {
     const row = document.createElement('div');
     row.className = 'tp-op';
+    if (isPre(op)) {
+      row.classList.add('pre');
+      row.innerHTML = `<span class="tp-n">Op ${i + 1}</span><select class="btn tp-side" aria-label="Lado"><option value="L">Predoblez lado izquierdo</option><option value="R">Predoblez lado derecho</option></select>`
+        + `<label class="tp-num">ala <input class="tp-dist" type="number" min="1" step="1"> mm</label><label class="tp-num">ángulo <input class="tp-ang" type="number" min="1" max="90" step="0.5"> °</label><button class="btn icon" title="Quitar operación">✕</button><div class="tp-info"></div>`;
+      const side = row.querySelector('.tp-side'), dist = row.querySelector('.tp-dist'), ang = row.querySelector('.tp-ang'), info = row.querySelector('.tp-info');
+      side.value = op.side; dist.value = op.dist; ang.value = op.angle;
+      const sync = () => {
+        op.side = side.value; op.name = `Predoblez lado ${SIDE_NAME[op.side]}`;
+        if (+dist.value > 0) op.dist = +dist.value;
+        if (+ang.value > 0) op.angle = Math.min(90, +ang.value);
+        info.innerHTML = toolInfo(op);
+      };
+      [side, dist, ang].forEach((el) => el.addEventListener('change', sync));
+      row.querySelector('button').addEventListener('click', () => { T.ops.splice(i, 1); renderToolPanel(); });
+      info.innerHTML = toolInfo(op);
+      box.appendChild(row);
+      return;
+    }
     row.innerHTML = `<span class="tp-n">Op ${i + 1}</span><input class="tp-name" type="text" aria-label="Nombre de la operación"><label class="btn">Cargar STEP…<input type="file" accept=".step,.stp,.STEP,.STP" hidden></label><button class="btn icon" title="Quitar operación">✕</button><div class="tp-info"></div>`;
     const name = row.querySelector('.tp-name');
     name.value = op.name;
@@ -630,9 +658,18 @@ function renderToolPanel() {
     });
     row.querySelector('button').addEventListener('click', () => { T.ops.splice(i, 1); renderToolPanel(); });
     row.querySelector('.tp-info').innerHTML = toolInfo(op);
+    if (op.tooling?.core) {
+      const cs = document.createElement('select');
+      cs.className = 'btn tp-core';
+      cs.setAttribute('aria-label', 'Inserción del mandril');
+      cs.innerHTML = '<option value="split">Mandril partido: entra la mitad por cada lado</option><option value="one">Mandril completo: entra por un lado</option>';
+      cs.value = op.coreSplit ? 'split' : 'one';
+      cs.addEventListener('change', () => { op.coreSplit = cs.value === 'split'; });
+      row.appendChild(cs);
+    }
     box.appendChild(row);
   });
-  $('tpRun').disabled = !T.ops.length || T.ops.some((o) => !o.tooling);
+  $('tpRun').disabled = !T.ops.length || T.ops.some((o) => !isPre(o) && !o.tooling);
 }
 
 async function loadToolOp(i, buf, fileName) {
@@ -658,9 +695,12 @@ async function loadToolsDemo() {
   const man = state.toolsDemo;
   if (!man) return;
   state.tools.blank = { ...state.tools.blank, ...(man.blank || {}) };
-  state.tools.ops = man.ops.map((o) => ({ name: o.name, file: null, tooling: null }));
+  state.tools.ops = man.ops.map((o) => (o.kind === 'prebend'
+    ? { kind: 'prebend', name: o.name || `Predoblez lado ${SIDE_NAME[o.side]}`, side: o.side === 'R' ? 'R' : 'L', dist: +o.dist || 60, angle: +o.angle || 20 }
+    : { name: o.name, file: null, tooling: null, coreSplit: !!o.coreSplit }));
   try {
     for (const [i, o] of man.ops.entries()) {
+      if (o.kind === 'prebend') continue;
       showLoading(`Descargando herramental · ${o.name}…`);
       const r = await fetch(o.file);
       if (!r.ok) throw new Error(`${o.file}: ${r.status}`);
@@ -668,7 +708,7 @@ async function loadToolsDemo() {
     }
   } catch (e) { showLoading(null); showError('No se pudo cargar el herramental de ejemplo: ' + e.message); }
   renderToolPanel();
-  if (state.tools.ops.every((o) => o.tooling && !o.error)) startTools();
+  if (state.tools.ops.every((o) => isPre(o) || (o.tooling && !o.error))) startTools();
   else $('toolPanel').hidden = false;
 }
 
@@ -679,12 +719,12 @@ function readBlankInputs() {
 
 function startTools() {
   readBlankInputs();
-  const T = state.tools, ops = T.ops.filter((o) => o.tooling);
+  const T = state.tools, ops = T.ops.filter((o) => isPre(o) || o.tooling);
   if (!ops.length) return;
   state.kind = 'tools';
   if (partMesh) partMesh.visible = false;
   feedTable.scale.set(2, 1, 1);
-  tp.setup(ops.map((o) => ({ name: o.name, tooling: o.tooling })), T.blank, machine);
+  tp.setup(ops.map((o) => (isPre(o) ? { kind: 'prebend', name: o.name, side: o.side, dist: o.dist, angle: o.angle } : { name: o.name, tooling: o.tooling, coreSplit: !!o.coreSplit })), T.blank, machine);
   state.name = `${ops.map((o) => o.name).join(' → ')} · lámina ${T.blank.W} × ${T.blank.L} × ${T.blank.T} mm`;
   $('hudYl').textContent = 'Trabe sobre cierre';
   replan();
@@ -733,21 +773,22 @@ function simulateTools(t) {
   const st = state.tplan.steps[info.op];
   $('hudStep').textContent = info.hudStep;
   $('hudY').textContent = `${info.d.toFixed(1)} mm`;
-  $('hudAngl').textContent = info.type === 'U' ? 'Envolvente' : 'Abertura entre puntas';
-  $('hudAng').textContent = info.type === 'U' ? `${info.wrapDeg.toFixed(1)}°` : `${info.gap.toFixed(1)} mm`;
+  $('hudAngl').textContent = info.type === 'P' ? 'Predoblez' : info.type === 'U' ? 'Envolvente' : 'Abertura entre puntas';
+  $('hudAng').textContent = info.type === 'P' ? `${info.betaDeg.toFixed(1)}°` : info.type === 'U' ? `${info.wrapDeg.toFixed(1)}°` : `${info.gap.toFixed(1)} mm`;
   $('hudF').textContent = `${info.force.toFixed(1)} t`;
   $('hudT').textContent = `${t.toFixed(1)} s`;
   highlightRow(info.op);
   drawScreenThrottled({
     status: info.status, program: state.tplan.steps.map((s) => s.type).join(' + '),
-    step: `Op ${info.op + 1} / ${info.nOps} ${st.type}`, angle: info.type === 'U' ? `${info.wrapDeg.toFixed(1)}° env.` : `${info.gap.toFixed(1)} mm`,
-    y: `${info.d.toFixed(2)} mm`, x: st.type === 'U' ? `${(state.tools.blank.W / 2).toFixed(1)} mm` : 'retirado',
+    step: `Op ${info.op + 1} / ${info.nOps} ${st.type}`, angle: info.type === 'P' ? `${info.betaDeg.toFixed(1)}°` : info.type === 'U' ? `${info.wrapDeg.toFixed(1)}° env.` : `${info.gap.toFixed(1)} mm`,
+    y: `${info.d.toFixed(2)} mm`, x: st.type === 'P' ? `${st.geom.dist.toFixed(1)} mm` : st.type === 'U' ? `${(state.tools.blank.W / 2).toFixed(1)} mm` : 'retirado',
     tool: toolLabel(st), force: `${info.force.toFixed(1)} t`, section: info.section,
   });
 }
 
 function toolLabel(st) {
   const g = st.geom || {};
+  if (st.type === 'P') return `P${g.punchAngle}° / V${g.V}`;
   if (st.type === 'U') return `P R${g.punchR.toFixed(1)} / D R${g.dieR.toFixed(1)}`;
   if (st.type === 'O') return `O R${g.upperR.toFixed(1)}${g.core ? ` · M Ø${(2 * g.core.r).toFixed(1)}` : ''}`;
   return '—';
@@ -790,39 +831,45 @@ function renderToolResults() {
 
   $('hPart').textContent = 'Lámina y producto';
   const rows = [['Material', mat.name], ['Lámina (blank)', `${B.W} × ${B.L} × ${B.T} mm`], ['Perímetro de corte', `${((2 * (B.W + B.L)) / 1000).toFixed(2)} m`]];
+  const deg = (r) => (r * 180) / Math.PI;
   for (const s of p.steps) {
     const g = s.geom || {};
-    if (s.type === 'U') {
+    if (s.type === 'P') {
+      rows.push([s.name, `ala ${g.dist} mm a ${g.angle}° (comando ${g.cmd.toFixed(1)}°) · V${g.V} · penetración ${g.depth.toFixed(2)} mm`]);
+    } else if (s.type === 'U') {
       const tl = s.tooling, P = tl.upper;
       const h = g.legTop - (P.cz - P.R - B.T);
       const w = 2 * (g.legX - P.cx) + B.T;
       rows.push([`${s.name} · punzón / dado`, `R${g.punchR.toFixed(2)} / R${g.dieR.toFixed(2)} · holgura ${g.clearance.toFixed(2)} mm`]);
       rows.push([`${s.name} · U formada`, `envolvente ${g.wrap.toFixed(1)}° · alto ${h.toFixed(1)} · ancho ${w.toFixed(1)} mm`]);
+      const fls = Object.values(s.flange || {});
+      if (fls.length) rows.push([`${s.name} · predoblez al salir`, fls.map((f) => `${SIDE_NAME[f.side].slice(0, 3)}. ${deg(f.phi0).toFixed(0)}° → ${deg(f.phiEnd).toFixed(1)}°`).join(' · ')]);
     } else if (s.type === 'O') {
       rows.push([`${s.name} · tubo`, `Ø ext ${g.OD.toFixed(2)} / Ø int ${g.ID.toFixed(2)} mm`]);
       rows.push(['Costura cerrada en herramienta', `${g.seam.toFixed(2)} mm`]);
       rows.push(['Costura tras recuperación elástica', `≈ ${g.seamSpring.toFixed(1)} mm (R medio ${g.springR.toFixed(2)})`]);
-      if (g.core) rows.push(['Mandril', `Ø${(2 * g.core.r).toFixed(2)} · holgura ${g.coreClear.toFixed(2)} mm`]);
+      if (g.core) rows.push(['Mandril', `Ø${(2 * g.core.r).toFixed(2)} · holgura final ${g.coreClear.toFixed(2)} mm${g.coreEntry != null ? ` · al entrar ${g.coreEntry.toFixed(2)} mm` : ''}`]);
+      if (g.core) rows.push(['Inserción del mandril', g.coreSplit ? `partido: 2 mitades de ${(g.core.length / 2).toFixed(0)} mm, una por cada extremo` : `completo (${g.core.length.toFixed(0)} mm) por un extremo`]);
     }
   }
-  rows.push(['Largo de herramental', p.steps.map((s) => `${s.tooling.toolLength.toFixed(0)} mm`).join(' / ')]);
+  rows.push(['Largo de herramental', p.steps.map((s) => (s.tooling ? `${s.tooling.toolLength.toFixed(0)} mm` : 'estándar')).join(' / ')]);
   $('partTable').innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
 
   $('hSeq').textContent = 'Operaciones';
   const seq = p.steps.map((s, i) => {
-    const main = `<tr data-step="${i}"><td>${i + 1}</td><td>${s.name}</td><td>${s.type}</td><td>${s.form.stroke.toFixed(1)}</td><td>${s.force.toFixed(1)}</td><td>${s.t.core ? 'sí' : '—'}</td><td>${s.t.total.toFixed(1)}</td></tr>`;
+    const main = `<tr data-step="${i}"><td>${i + 1}</td><td>${s.name}</td><td>${s.type}</td><td>${s.form.stroke.toFixed(1)}</td><td>${s.force.toFixed(1)}</td><td>${s.t.core ? (s.geom.coreSplit ? '½ + ½' : 'sí') : '—'}</td><td>${s.t.total.toFixed(1)}</td></tr>`;
     return main + (s.notes.length ? `<tr class="note"><td></td><td colspan="6">⚠ ${s.notes.join(' · ')}</td></tr>` : '');
   }).join('');
   $('seqTable').innerHTML = `<tr><th>#</th><th>Operación</th><th>Tipo</th><th>Carrera mm</th><th>Fuerza t</th><th>Mandril</th><th>s</th></tr>${seq}`;
   lastRow = -2;
 
   $('batchTable').innerHTML = [
-    ['Piezas', cfg.batch], ['Preparación', `${cfg.setupMin} min × ${p.steps.length} herramentales`],
+    ['Piezas', cfg.batch], ['Preparación', `${cfg.setupMin} min × ${p.setups} herramentales${p.steps.some((s) => s.type === 'P') ? ' (predobleces con el mismo estándar)' : ''}`],
     ['Tiempo total de lote', `${p.cost.batchHours.toFixed(2)} h`], ['Costo total de lote', fmtMoney(p.cost.batchTotal)],
   ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
   const w = [...p.warnings];
   $('warnings').innerHTML = w.length ? `<div class="warn"><b>Observaciones</b><ul>${w.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : '';
-  $('fineNote').textContent = 'Estimaciones de ingeniería: sección en deformación plana extruida a lo largo; fuerza de la U por doblado al aire con factor de envolvente, fuerza del cierre O por articulaciones plásticas (más compresión si la lámina excede la cavidad); recuperación elástica del anillo por Gardiner. Valida contra tu prensa y la simulación de AutoForm.';
+  $('fineNote').textContent = 'Estimaciones de ingeniería: sección en deformación plana extruida a lo largo; predoblez por doblado al aire (V estándar, ala rígida; el punzón de la U la plancha si choca con ella); fuerza de la U por doblado al aire con factor de envolvente, fuerza del cierre O por articulaciones plásticas (más compresión si la lámina excede la cavidad); recuperación elástica del anillo por Gardiner. Valida contra tu prensa y la simulación de AutoForm.';
   document.querySelectorAll('[data-cur]').forEach((el) => (el.textContent = `${cfg.currency}${el.textContent.replace(/^[A-Z]{3}/, '')}`));
 }
 
@@ -843,6 +890,13 @@ function toolCsvLines() {
 $('btnTools').addEventListener('click', () => { renderToolPanel(); $('toolPanel').hidden = false; });
 $('tpClose').addEventListener('click', () => ($('toolPanel').hidden = true));
 $('tpAdd').addEventListener('click', () => { state.tools.ops.push({ name: `Op ${state.tools.ops.length + 1}`, file: null, tooling: null }); renderToolPanel(); });
+$('tpAddPre').addEventListener('click', () => {
+  // los predobleces van antes de la U: se insertan tras el último predoblez inicial
+  const ops = state.tools.ops, at = ops.findIndex((o) => !isPre(o)), i = at < 0 ? ops.length : at;
+  const side = i > 0 && isPre(ops[i - 1]) && ops[i - 1].side === 'L' ? 'R' : 'L';
+  ops.splice(i, 0, { kind: 'prebend', name: `Predoblez lado ${SIDE_NAME[side]}`, side, dist: 60, angle: 20 });
+  renderToolPanel();
+});
 $('tpDemo').addEventListener('click', () => { $('toolPanel').hidden = true; loadToolsDemo(); });
 $('tpRun').addEventListener('click', startTools);
 ['tp-W', 'tp-L', 'tp-T'].forEach((id) => $(id).addEventListener('change', readBlankInputs));

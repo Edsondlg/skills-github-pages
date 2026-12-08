@@ -117,7 +117,7 @@
       <div class="csvbox" id="csvbox" hidden><p>Copia este texto (Ctrl+C) y pégalo en Excel:</p><textarea id="csvText" readonly></textarea><button id="csvClose" class="btn">Cerrar</button></div>
       <div class="toolpanel" id="toolPanel" hidden>
         <div class="tp-head"><b>Proceso con herramental propio</b><button id="tpClose" class="btn icon" title="Cerrar">✕</button></div>
-        <p class="tp-sub">Carga un STEP de herramientas por operación, en posición cerrada y con Z como dirección de la prensa (como exporta AutoForm). Se detectan el dado inferior, el punzón o dado superior y el mandril.</p>
+        <p class="tp-sub">Carga un STEP de herramientas por operación, en posición cerrada y con Z como dirección de la prensa (como exporta AutoForm). Se detectan el dado inferior, el punzón o dado superior y el mandril. Los predobleces de ala se hacen con el punzón y la matriz V estándar de la máquina.</p>
         <div class="tp-blank">
           <label>Ancho lámina <span><input id="tp-W" type="number" step="0.1" min="1"> mm</span></label>
           <label>Largo lámina <span><input id="tp-L" type="number" step="1" min="1"> mm</span></label>
@@ -126,8 +126,9 @@
         <p class="tp-sub">El material, las velocidades y los costos se toman del panel izquierdo.</p>
         <div id="tpOps"></div>
         <div class="tp-actions">
+          <button id="tpAddPre" class="btn" title="Predoblez de un ala en la plegadora con punzón y matriz V estándar (antes de la U)">+ Predoblez</button>
           <button id="tpAdd" class="btn">+ Operación</button>
-          <button id="tpDemo" class="btn" hidden>Usar herramental de ejemplo (U + O)</button>
+          <button id="tpDemo" class="btn" hidden>Usar herramental de ejemplo</button>
           <button id="tpRun" class="btn primary" disabled>Simular proceso</button>
         </div>
       </div>

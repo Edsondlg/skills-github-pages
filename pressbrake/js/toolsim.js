@@ -1,7 +1,7 @@
 // Vista 3D del proceso con herramental propio: monta las herramientas del STEP en la prensa,
 // anima la lámina (sección 2D extruida a lo largo) y arma la línea de tiempo por operación.
 import * as THREE from 'three';
-import { NHALF, sectionU, sectionO, fullSection, planToolProcess } from './toolform.js';
+import { NHALF, sectionU, sectionUFull, sectionOFull, prebendSection, flangedFlat, planToolProcess } from './toolform.js';
 
 export const TP_PH = {
   load: 'Carga', coreIn: 'Entra mandril', approach: 'Aproximación', form: 'Formado', dwell: 'Descompresión',
@@ -15,6 +15,7 @@ export const TP_PHC = {
 const ease = (u) => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
 const clamp01 = (u) => Math.min(1, Math.max(0, u));
 const SEAT_Y = 120; // altura local (en la trabe) donde asienta el herramental superior (= alto de punzón de la máquina)
+const lerpSec = (a, b, u) => a.map((p, i) => [p[0] + (b[i][0] - p[0]) * u, p[1] + (b[i][1] - p[1]) * u]);
 
 export class ToolProcess {
   constructor(scene, sheetMaterial, roughMap) {
@@ -36,17 +37,23 @@ export class ToolProcess {
     this.table = { x: 1900, top: -245, zBlank: 975, zDone: 1225 };
   }
 
-  /** ops: [{name, tooling}] · blank: {W, L, T} */
+  /** ops: [{name, tooling, coreSplit?} | {name, kind: 'prebend', side, dist, angle}] · blank: {W, L, T} */
   setup(ops, blank, machine) {
     this.detach();
     this.disposeTools();
-    this.ops = ops.map((o) => ({ ...o, view: this.buildToolView(o.tooling, machine.cfg.dieHeight) }));
+    this.stdV = null;
+    this.ops = ops.map((o) => ({ ...o, view: o.kind === 'prebend' ? this.stdView() : this.buildToolView(o.tooling, machine.cfg.dieHeight, !!o.coreSplit) }));
     this.blank = { ...blank };
     this.buildSheet();
     this.attach(machine);
   }
 
-  buildToolView(tl, dieHeight) {
+  /** Predoblez: punzón y matriz V estándar de la máquina (cara de la matriz en y = 0, línea de doblez en z = 0). */
+  stdView() {
+    return { std: true, D: 0, zc: 0, lc: 0, ramClosed: 0, lower: new THREE.Group(), upper: new THREE.Group(), core: new THREE.Group(), coreOut: 0 };
+  }
+
+  buildToolView(tl, dieHeight, split = false) {
     const lowerG = tl.groups.find((g) => g.role === 'lower');
     const upperG = tl.groups.find((g) => g.role === 'upper');
     const D = -dieHeight - lowerG.zMin; // la base del dado inferior asienta en la mesa
@@ -72,35 +79,68 @@ export class ToolProcess {
       return m;
     };
     const lower = new THREE.Group(), upper = new THREE.Group(), core = new THREE.Group();
+    const coreG = tl.core ? tl.groups.filter((g) => g.role === 'core').sort((a, b) => (b.lMax - b.lMin) - (a.lMax - a.lMin))[0] : null;
+    split = split && !!coreG;
+    const xMid = coreG ? (coreG.lMin + coreG.lMax) / 2 - lc : 0;
+    const coreL = new THREE.Group(), coreR = new THREE.Group();
+    if (split) core.add(coreL, coreR);
     for (const g of tl.groups) {
       for (const q of g.parts) {
         if (g.role === 'lower') lower.add(mk(q, D, this.mats.lower));
         else if (g.role === 'upper') upper.add(mk(q, SEAT_Y - upTop, this.mats.upper));
-        else core.add(mk(q, D, this.mats.core));
+        else if (!split) core.add(mk(q, D, this.mats.core));
+        else {
+          // mandril partido a la mitad: cada mitad entra por su extremo
+          const m = mk(q, D, this.mats.core);
+          for (const [grp, left] of [[coreL, true], [coreR, false]]) {
+            const h = new THREE.Mesh(clipGeometry(m.geometry, xMid, left), this.mats.core);
+            h.castShadow = h.receiveShadow = true;
+            if (h.geometry.attributes.position.count) grp.add(h);
+          }
+          m.geometry.dispose();
+        }
       }
     }
-    let coreOut = 0;
+    const view = { D, zc, lc, upTop, ramClosed: upTop + D - SEAT_Y, lower, upper, core, coreOut: 0, split };
     if (tl.core) {
-      // carro del mandril en el extremo izquierdo (inserción axial desde la izquierda)
-      const coreG = tl.groups.filter((g) => g.role === 'core').sort((a, b) => (b.lMax - b.lMin) - (a.lMax - a.lMin))[0];
-      const xEnd = coreG.lMin - lc;
-      const r = tl.core.r;
-      const flange = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.25, r * 1.25, 30, 48), this.mats.core);
-      flange.rotation.z = Math.PI / 2;
-      flange.position.set(xEnd - 15, tl.core.cz + D, tl.core.cx - zc);
-      const cart = new THREE.Mesh(new THREE.BoxGeometry(120, r * 3.2, r * 3), this.mats.cart);
-      cart.position.set(xEnd - 90, tl.core.cz + D, tl.core.cx - zc);
-      flange.castShadow = cart.castShadow = true;
-      core.add(flange, cart);
-      coreOut = -(tl.toolLength / 2 + (coreG.lMax - coreG.lMin) / 2 + 80);
+      // carro(s) del mandril: en el extremo izquierdo, o en ambos si el mandril es partido
+      const r = tl.core.r, y = tl.core.cz + D, z = tl.core.cx - zc;
+      const carriage = (xEnd, dir, grp) => {
+        const flange = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.25, r * 1.25, 30, 48), this.mats.core);
+        flange.rotation.z = Math.PI / 2;
+        flange.position.set(xEnd + 15 * dir, y, z);
+        const cart = new THREE.Mesh(new THREE.BoxGeometry(120, r * 3.2, r * 3), this.mats.cart);
+        cart.position.set(xEnd + 90 * dir, y, z);
+        flange.castShadow = cart.castShadow = true;
+        grp.add(flange, cart);
+      };
+      if (split) {
+        carriage(coreG.lMin - lc, -1, coreL);
+        carriage(coreG.lMax - lc, 1, coreR);
+        // tapas en el corte
+        for (const [grp, dir] of [[coreL, 1], [coreR, -1]]) {
+          const cap = new THREE.Mesh(new THREE.CircleGeometry(r * 0.998, 64), this.mats.core);
+          cap.rotation.y = (dir * Math.PI) / 2;
+          cap.position.set(xMid, y, z);
+          grp.add(cap);
+        }
+        // al retirarse, el extremo interior de cada mitad queda fuera del herramental
+        view.coreOutL = -tl.toolLength / 2 - 40 - xMid;
+        view.coreOutR = tl.toolLength / 2 + 40 - xMid;
+        Object.assign(view, { coreL, coreR });
+      } else {
+        carriage(coreG.lMin - lc, -1, core);
+        view.coreOut = -(tl.toolLength / 2 + (coreG.lMax - coreG.lMin) / 2 + 80);
+      }
     }
     lower.visible = upper.visible = core.visible = false;
-    return { D, zc, lc, upTop, ramClosed: upTop + D - SEAT_Y, lower, upper, core, coreOut };
+    return view;
   }
 
   attach(machine) {
     this.machine = machine;
     machine.toolGroup.visible = machine.dieGroup.visible = false;
+    if (this.stdV) machine.setTools(this.stdV, this.blank.L);
     for (const o of this.ops) { machine.group.add(o.view.lower, o.view.core); machine.ram.add(o.view.upper); }
     if (this.sheet) { this.scene.add(this.sheet); this.sheet.visible = true; }
   }
@@ -192,33 +232,45 @@ export class ToolProcess {
   // ---------- plan y línea de tiempo ----------
   replan(mat, cfg) {
     const { W, T } = this.blank;
-    this.plan = planToolProcess(this.ops.map((o) => ({ name: o.name, tooling: o.tooling })), this.blank, mat, cfg);
+    this.plan = planToolProcess(this.ops, this.blank, mat, cfg);
+    this.stdV = null;
     this.plan.steps.forEach((st, k) => {
       const o = this.ops[k], tl = o.tooling;
       const pre = { st };
-      if (st.type === 'U') {
+      if (st.type === 'P') {
+        const g = st.geom, V = g.V;
+        this.stdV = V;
+        o.view.ramClosed = T - g.depth; // punta del punzón en el fondo de la carrera
+        pre.open = st.form.open; pre.stroke = st.form.stroke; pre.depth = g.depth;
+        pre.cmd = (g.cmd * Math.PI) / 180; pre.ang = (g.angle * Math.PI) / 180;
+        pre.at = (beta) => prebendSection(W, T, st.flBefore, g.side, g.dist, beta, V);
+        pre.betaOf = (d) => (d >= g.depth ? 0 : 2 * Math.atan((g.depth - d) / (V / 2)));
+        pre.first = pre.at(0); pre.last = pre.at(pre.ang);
+        pre.rest = prebendSection(W, T, st.flAfter, g.side, g.dist, 0, V); // apoyada plana tras soltarla
+      } else if (st.type === 'U') {
         pre.dC = st.form.stroke; pre.open = st.form.open;
-        pre.at = (d) => fullSection(sectionU(tl, T, W, d).pts, tl.lower.cx);
+        pre.at = (d) => sectionUFull(tl, T, W, d, st.flange);
         pre.first = pre.at(pre.open); pre.last = pre.at(0);
       } else if (st.type === 'O') {
         pre.stroke = st.form.stroke; pre.open = st.form.open;
         const N = 60, gm = [];
-        for (let i = 0; i <= N; i++) { const g = sectionO(tl, T, W, st.prev, i / N).dieGap; gm.push(i ? Math.min(gm[i - 1], g) : g); }
+        for (let i = 0; i <= N; i++) { const g = sectionOFull(tl, T, W, st.prevL, st.prev, i / N).dieGap; gm.push(i ? Math.min(gm[i - 1], g) : g); }
         pre.uOf = (d) => { // carrera del dado → avance del cierre
           if (d >= gm[0]) return 0;
           for (let i = 1; i <= N; i++) if (gm[i] <= d) { const f = (gm[i - 1] - d) / Math.max(1e-9, gm[i - 1] - gm[i]); return (i - 1 + f) / N; }
           return 1;
         };
-        pre.at = (u, R) => fullSection(sectionO(R ? { ...tl, closeR: R } : tl, T, W, st.prev, u).pts, tl.lower.cx);
+        pre.at = (u, R) => sectionOFull(R ? { ...tl, closeR: R } : tl, T, W, st.prevL, st.prev, u).pts;
         pre.Rm = tl.closeR; pre.Rf = st.geom.springR;
         pre.first = pre.at(0); pre.last = pre.at(1, pre.Rf);
       } else {
         pre.open = 60;
-        const flat = Array.from({ length: 2 * NHALF + 1 }, (_, i) => [tl.lower.cx - W / 2 + (W * i) / (2 * NHALF), (tl.lower?.top ?? 0) + T / 2]);
+        const flat = Array.from({ length: 2 * NHALF + 1 }, (_, i) => [(tl?.lower?.cx ?? 0) - W / 2 + (W * i) / (2 * NHALF), (tl?.lower?.top ?? 0) + T / 2]);
         pre.at = () => flat; pre.first = pre.last = flat;
       }
       o.pre = pre;
     });
+    if (this.machine && this.stdV) this.machine.setTools(this.stdV, this.blank.L);
     this.buildTimeline();
     return this.plan;
   }
@@ -253,55 +305,81 @@ export class ToolProcess {
     const ph = tl.phases.find((p) => t >= p.t0 && t < p.t1) || tl.phases[tl.phases.length - 1];
     const u = clamp01((t - ph.t0) / Math.max(1e-6, ph.t1 - ph.t0));
     const k = ph.i, o = this.ops[k], pre = o.pre, st = plan.steps[k], view = o.view, n = this.ops.length;
-    this.ops.forEach((q, j) => { q.view.lower.visible = q.view.upper.visible = j === k; q.view.core.visible = j === k && !!q.tooling.core; });
-    let sec = pre.first, d = pre.open, fF = 0, offset = new THREE.Vector3(), coreX = view.coreOut;
+    const isP = st.type === 'P', T = this.blank.T;
+    this.ops.forEach((q, j) => { q.view.lower.visible = q.view.upper.visible = j === k; q.view.core.visible = j === k && !!q.tooling?.core; });
+    mach.toolGroup.visible = mach.dieGroup.visible = isP; // predoblez con punzón y matriz V estándar
+    this.sheet.rotation.y = 0;
+    let sec = pre.first, d = pre.open, fF = 0, offset = new THREE.Vector3(), beta = 0;
     let status = TP_PH[ph.k].toUpperCase();
     const coreIn = ph.k === 'coreIn' ? ease(u) : ['approach', 'form', 'dwell', 'ret'].includes(ph.k) ? 1 : ph.k === 'coreOut' ? 1 - ease(u) : 0;
     if (ph.k === 'load') {
-      const from = k === 0 ? this.tableOffset(sec, view, this.table.zBlank) : this.tableOffset(sec, view, this.table.zDone);
-      offset = arc(from, new THREE.Vector3(), ease(u), 320);
+      const prevSt = k > 0 ? plan.steps[k - 1] : null;
+      if (isP && prevSt?.type === 'P') {
+        // entre predobleces: sacar la lámina, girarla 180° (el otro lado al tope) y volver a meterla
+        const flip = prevSt.side !== st.side, first = pre.first;
+        const c = first.reduce((s, p) => s + p[0], 0) / first.length;
+        const target = flip ? first.map(([x, z]) => [2 * c - x, z]) : first;
+        sec = lerpSec(this.ops[k - 1].pre.last, target, ease(u));
+        const pull = 700 * (u < 0.3 ? ease(u / 0.3) : u < 0.7 ? 1 : 1 - ease((u - 0.7) / 0.3));
+        const th = flip ? Math.PI * ease(clamp01((u - 0.3) / 0.4)) : 0;
+        this.sheet.rotation.y = th;
+        offset = new THREE.Vector3(-c * Math.sin(th), 40 * Math.sin(Math.PI * u), c - c * Math.cos(th) + pull);
+      } else {
+        const from = k === 0 ? this.tableOffset(sec, view, this.table.zBlank) : this.tableOffset(sec, view, this.table.zDone);
+        offset = arc(from, new THREE.Vector3(), ease(u), 320);
+      }
       // la trabe pasa de la altura abierta de la operación anterior a la de ésta
       if (k > 0) { const pv = this.ops[k - 1]; const yPrev = pv.view.ramClosed + pv.pre.open; d = (yPrev + (view.ramClosed + pre.open - yPrev) * ease(clamp01(u * 2))) - view.ramClosed; }
     } else if (ph.k === 'approach') {
-      const c = st.type === 'O' ? pre.stroke : pre.dC ?? 0;
+      const c = st.type === 'O' || isP ? pre.stroke : pre.dC ?? 0;
       d = pre.open - (pre.open - c) * ease(u);
     } else if (ph.k === 'form') {
       if (st.type === 'U') { d = pre.dC * (1 - u); sec = pre.at(d); fF = Math.min(1, 0.35 + 0.9 * u); }
       else if (st.type === 'O') { d = pre.stroke * (1 - u); sec = pre.at(pre.uOf(d)); fF = 0.15 + 0.85 * u * u; }
+      else if (isP) { d = pre.stroke * (1 - u); beta = pre.betaOf(d); sec = pre.at(beta); fF = d < pre.depth ? Math.min(1, 0.5 + (0.5 * (pre.depth - d)) / pre.depth) : 0; }
       else d = pre.open * (1 - u);
     } else if (ph.k === 'dwell') {
-      d = 0; sec = st.type === 'O' ? pre.at(1) : pre.last; fF = 1 - u;
+      d = 0; fF = 1 - u;
+      if (isP) { beta = pre.cmd; sec = pre.at(beta); } else sec = st.type === 'O' ? pre.at(1) : pre.last;
     } else if (ph.k === 'ret') {
       d = pre.open * ease(u);
-      sec = st.type === 'O' ? pre.at(1, pre.Rm + (pre.Rf - pre.Rm) * clamp01(u * 3)) : pre.last;
+      if (isP) { beta = pre.cmd - (pre.cmd - pre.ang) * clamp01(u * 4); sec = pre.at(beta); } // recuperación elástica al soltar
+      else sec = st.type === 'O' ? pre.at(1, pre.Rm + (pre.Rf - pre.Rm) * clamp01(u * 3)) : pre.last;
     } else if (ph.k === 'coreIn') {
       sec = pre.first;
     } else { // coreOut, unload
       sec = pre.last;
-      if (ph.k === 'unload') offset = arc(new THREE.Vector3(), this.tableOffset(sec, view, this.table.zDone), ease(u), 320);
+      if (isP) beta = pre.ang;
+      if (ph.k === 'unload') {
+        const rest = isP ? pre.rest : pre.last;
+        if (isP) sec = lerpSec(pre.last, rest, clamp01(u / 0.35));
+        offset = arc(new THREE.Vector3(), this.tableOffset(rest, view, this.table.zDone), ease(u), 320);
+      }
     }
-    if (o.tooling.core) coreX = view.coreOut * (1 - coreIn);
-    view.core.position.x = coreX;
+    if (o.tooling?.core) {
+      if (view.split) { view.coreL.position.x = view.coreOutL * (1 - coreIn); view.coreR.position.x = view.coreOutR * (1 - coreIn); }
+      else view.core.position.x = view.coreOut * (1 - coreIn);
+    }
     mach.setTipY(view.ramClosed + d);
-    // tope trasero: referencia el borde de la lámina en la U; se retira en el cierre
-    const flatY = (o.tooling.lower.top ?? 0) + view.D + this.blank.T / 2;
-    mach.setBackgauge(st.type === 'U' ? -this.blank.W / 2 - 6 : -420, 320, flatY - 5);
+    // tope trasero: referencia el borde de la lámina en el predoblez y en la U; se retira en el cierre
+    if (isP) mach.setBackgauge(-st.geom.dist - 6, 320, T / 2 - 5);
+    else mach.setBackgauge(st.type === 'U' ? -this.blank.W / 2 - 6 : -420, 320, (o.tooling?.lower?.top ?? 0) + view.D + T / 2 - 5);
     this.setSection(sec, view);
     this.sheet.position.copy(offset);
     // indicadores
     const tipL = sec[0], tipR = sec[sec.length - 1];
-    const gap = Math.max(0, Math.hypot(tipR[0] - tipL[0], tipR[1] - tipL[1]) - this.blank.T * 0);
-    const wrap = st.type === 'U' && ph.k === 'form' ? sectionU(o.tooling, this.blank.T, this.blank.W, d).alpha : st.type === 'U' && ['load', 'approach'].includes(ph.k) ? 0 : st.type === 'U' ? st.geom.wrap * Math.PI / 180 : 0;
+    const gap = Math.hypot(tipR[0] - tipL[0], tipR[1] - tipL[1]);
+    const wrap = st.type === 'U' && ph.k === 'form' ? sectionU(o.tooling, T, this.blank.W, d).alpha : st.type === 'U' && ['load', 'approach'].includes(ph.k) ? 0 : st.type === 'U' ? st.geom.wrap * Math.PI / 180 : 0;
     const force = st.force * fF;
-    if (ph.k === 'form') status = st.type === 'O' ? 'CERRANDO' : 'FORMANDO';
+    if (ph.k === 'form') status = st.type === 'O' ? 'CERRANDO' : isP ? 'DOBLANDO' : 'FORMANDO';
     return {
       phase: ph, op: k, nOps: n, name: st.name, type: st.type,
       hudStep: `Op ${k + 1}/${n} · ${st.name} · ${TP_PH[ph.k]}`,
-      d, gap, wrapDeg: (wrap * 180) / Math.PI, force, status, section: sec,
+      d, gap, wrapDeg: (wrap * 180) / Math.PI, betaDeg: (beta * 180) / Math.PI, force, status, section: sec,
     };
   }
 
-  /** Vista de pieza: etapa p ∈ [0, 1] recorre todas las operaciones (plano → U → O). */
+  /** Vista de pieza: etapa p ∈ [0, 1] recorre todas las operaciones (plano → predobleces → U → O). */
   partView(p, floorY) {
     if (!this.plan) return;
     const n = this.ops.length;
@@ -310,8 +388,14 @@ export class ToolProcess {
     let sec;
     if (st.type === 'U') sec = pre.at(pre.dC * (1 - lp));
     else if (st.type === 'O') sec = lp <= 0.9 ? pre.at(lp / 0.9) : pre.at(1, pre.Rm + (pre.Rf - pre.Rm) * (lp - 0.9) / 0.1);
-    else sec = pre.first;
+    else if (st.type === 'P') {
+      // lámina plana con el ala de este lado creciendo hasta su ángulo (marco natural, sin girarla)
+      const fl = { ...st.flBefore }, a = st.flAfter[st.side], b = st.flBefore[st.side];
+      if (a) fl[st.side] = { dist: a.dist, phi: (b && Math.abs(b.dist - a.dist) < 0.5 ? b.phi : 0) * (1 - lp) + a.phi * lp };
+      sec = flangedFlat(this.blank.W, fl);
+    } else sec = pre.first;
     if (seg === 0 && lp === 0 && st.type === 'U') sec = pre.first;
+    this.sheet.rotation.y = 0;
     this.setSection(sec, o.view);
     const zMid = sec.reduce((s, q) => s + q[0], 0) / sec.length - o.view.zc;
     this.sheet.position.set(0, floorY + 760 - this.minY + 0.5, 900 - zMid);
@@ -325,4 +409,36 @@ function arc(a, b, u, lift) {
   const p = a.clone().lerp(b, u);
   p.y += lift * Math.sin(Math.PI * u);
   return p;
+}
+
+/** Recorta una geometría (posición + normal) por el plano x = xc; conserva el lado izquierdo o el derecho. */
+function clipGeometry(geo, xc, keepLeft) {
+  const P = geo.attributes.position.array, N = geo.attributes.normal.array, I = geo.index ? geo.index.array : null;
+  const nT = I ? I.length / 3 : P.length / 9;
+  const pos = [], nor = [];
+  const vtx = (i) => ({ p: [P[3 * i], P[3 * i + 1], P[3 * i + 2]], n: [N[3 * i], N[3 * i + 1], N[3 * i + 2]] });
+  const inside = (v) => (keepLeft ? v.p[0] <= xc : v.p[0] >= xc);
+  const cut = (a, b) => {
+    const t = (xc - a.p[0]) / (b.p[0] - a.p[0]);
+    return { p: a.p.map((v, k) => v + t * (b.p[k] - v)), n: a.n.map((v, k) => v + t * (b.n[k] - v)) };
+  };
+  const push = (...vs) => { for (const v of vs) { pos.push(...v.p); nor.push(...v.n); } };
+  for (let t = 0; t < nT; t++) {
+    const tri = [0, 1, 2].map((a) => vtx(I ? I[3 * t + a] : 3 * t + a));
+    const ins = tri.map(inside);
+    if (ins[0] && ins[1] && ins[2]) { push(...tri); continue; }
+    if (!ins[0] && !ins[1] && !ins[2]) continue;
+    const poly = [];
+    for (let a = 0; a < 3; a++) {
+      const b = (a + 1) % 3;
+      if (ins[a]) poly.push(tri[a]);
+      if (ins[a] !== ins[b]) poly.push(cut(tri[a], tri[b]));
+    }
+    for (let q = 1; q + 1 < poly.length; q++) push(poly[0], poly[q], poly[q + 1]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.normalizeNormals();
+  return g;
 }

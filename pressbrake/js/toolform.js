@@ -1,9 +1,12 @@
 // Procesos de formado con herramental propio (STEP de herramientas, p. ej. exportado de AutoForm).
 // Convención de entrada: Z = dirección de prensa, el eje más largo de X/Y = largo de la pieza.
 // La lámina se modela como sección 2D (deformación plana) extruida a lo largo del herramental.
-// Sin dependencias: funciona en navegador y en Node.
+// Funciona en navegador y en Node.
+import { chooseV, tonnage } from './process.js';
 
 const TAU = Math.PI * 2;
+const rad = (d) => (d * Math.PI) / 180;
+const deg = (r) => (r * 180) / Math.PI;
 
 // ---------- importación y agrupación ----------
 /** meshes: [{name, positions: Float32Array, index: Uint32Array}] de una operación */
@@ -68,6 +71,7 @@ export function analyzeTooling(meshes) {
     T.type = 'U';
     T.upper = analyzePunch(up);
   }
+  T.upper.zTop = upper.zMax;
   // núcleos (mandril): círculo en la sección
   const cores = groups.filter((g) => g.role === 'core');
   if (cores.length) {
@@ -183,8 +187,11 @@ function analyzeCavity(env, cx0) {
 // borde (s = W/2); se refleja para la otra mitad. N puntos por mitad.
 export const NHALF = 90;
 
-/** U: punzón (círculo) empujando la lámina plana dentro del dado; ala recta apoyada en el dado. */
-export function sectionU(op, T, W, d) {
+/**
+ * U: punzón (círculo) empujando la lámina plana dentro del dado; ala recta apoyada en el dado.
+ * fl (opcional) = {sb, phi}: ala predoblada a partir de la longitud de arco sb (desde el centro), girada phi hacia dentro.
+ */
+export function sectionU(op, T, W, d, fl) {
   // d = desplazamiento del punzón sobre su posición cerrada (0 = fondo)
   const L = op.lower, P = op.upper;
   const a = P.R + T / 2; // radio medio de la lámina sobre la nariz
@@ -221,7 +228,26 @@ export function sectionU(op, T, W, d) {
       pts.push([tx + (s - arc) * Math.cos(alpha), tz + (s - arc) * Math.sin(alpha)]);
     }
   }
-  return { pts, alpha, contact: pcz - a < zFlat };
+  return { pts: fl ? applyFlange(pts, fl.sb, fl.phi) : pts, base: pts, alpha, contact: pcz - a < zFlat };
+}
+
+/** Gira rígidamente (antihorario: hacia dentro en la media sección derecha) los puntos más allá de la longitud de arco sb. */
+export function applyFlange(pts, sb, phi) {
+  if (!(phi > 1e-9)) return pts;
+  const out = pts.map((p) => p.slice());
+  const c = Math.cos(phi), sn = Math.sin(phi);
+  let s = 0, K = null;
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, z0] = pts[i - 1], [x1, z1] = pts[i];
+    const l = Math.hypot(x1 - x0, z1 - z0);
+    if (!K && s + l >= sb) { const f = (sb - s) / (l || 1); K = [x0 + f * (x1 - x0), z0 + f * (z1 - z0)]; }
+    s += l;
+    if (K && s > sb) {
+      const dx = x1 - K[0], dz = z1 - K[1];
+      out[i] = [K[0] + dx * c - dz * sn, K[1] + dx * sn + dz * c];
+    }
+  }
+  return out;
 }
 
 /** Curvatura discreta de una media sección (para encadenar operaciones). */
@@ -258,28 +284,163 @@ export function sectionO(op, T, W, prev, u) {
   return { pts, dieGap: Math.max(0, dz) };
 }
 
+/** O con mitades distintas (p. ej. predoblez sólo de un lado): sección completa y abertura del dado superior. */
+export function sectionOFull(op, T, W, prevL, prevR, u) {
+  const r = sectionO(op, T, W, prevR, u);
+  const l = prevL === prevR ? r : sectionO(op, T, W, prevL, u);
+  return { pts: fullFrom(l.pts, r.pts, op.lower.cx), dieGap: Math.max(l.dieGap, r.dieGap) };
+}
+
+// ---------- predoblez de alas (plegadora con punzón y matriz V estándar) ----------
+/** Punto de la lámina plana con alas predobladas, a longitud de arco s desde el borde izquierdo (cuerpo en z = 0, centro en x = 0). */
+function flatPoint(W, fl, s) {
+  const bL = fl?.L ? fl.L.dist : -1, bR = fl?.R ? W - fl.R.dist : W + 1;
+  if (s < bL) { const p = rad(fl.L.phi), r = bL - s; return [bL - W / 2 - r * Math.cos(p), r * Math.sin(p)]; }
+  if (s > bR) { const p = rad(fl.R.phi), r = s - bR; return [bR - W / 2 + r * Math.cos(p), r * Math.sin(p)]; }
+  return [s - W / 2, 0];
+}
+
+/** Sección completa (borde izq. → der.) de la lámina plana con alas predobladas. fl = {L: {dist, phi°}, R: …}. */
+export function flangedFlat(W, fl) {
+  const M = 2 * NHALF + 1;
+  return Array.from({ length: M }, (_, i) => flatPoint(W, fl, (W * i) / (M - 1)));
+}
+
+/**
+ * Sección en la plegadora durante el predoblez del lado `side` a `dist` mm del borde con ángulo de doblez beta (rad).
+ * Marco de la máquina: x hacia el operador (el ala a doblar queda atrás, contra el tope), z hacia arriba, cara de la
+ * matriz en z = 0, línea de doblez en x = 0. Doblado al aire: ambos brazos suben beta/2 apoyados en los hombros de la V.
+ */
+export function prebendSection(W, T, fl, side, dist, beta, V) {
+  const M = 2 * NHALF + 1;
+  const sb = side === 'R' ? W - dist : dist;
+  const K = flatPoint(W, fl, sb);
+  const mir = side === 'R' ? -1 : 1;
+  const a = beta / 2, y0 = T / 2 - (V / 2) * Math.tan(a);
+  const out = [];
+  for (let i = 0; i < M; i++) {
+    const s = (W * i) / (M - 1);
+    const [x, z] = flatPoint(W, fl, s);
+    const dx = (x - K[0]) * mir, dz = z - K[1];
+    const back = side === 'R' ? s > sb : s < sb;
+    const th = back ? -a : a;
+    const c = Math.cos(th), sn = Math.sin(th);
+    out.push([dx * c - dz * sn, y0 + dx * sn + dz * c]);
+  }
+  return out;
+}
+
+// ---------- contacto ala predoblada ↔ punzón de la U ----------
+function punchOutline(P, T) {
+  const env = P.env, pts = [];
+  for (let i = 0; i < env.x.length; i++) if (Number.isFinite(env.z[i])) pts.push([env.x[i], env.z[i]]);
+  const sel = pts.filter((_, i) => i % 5 === 0 || i === pts.length - 1);
+  const top = Number.isFinite(P.zTop) ? P.zTop : Math.max(...pts.map((p) => p[1])) + 50;
+  return { poly: [[sel[0][0], top], ...sel, [sel[sel.length - 1][0], top]], x0: sel[0][0], x1: sel[sel.length - 1][0], top, env, lim: T / 2 - 0.12 };
+}
+function segDist(px, pz, ax, az, bx, bz) {
+  const vx = bx - ax, vz = bz - az, l2 = vx * vx + vz * vz;
+  const t = l2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * vx + (pz - az) * vz) / l2)) : 0;
+  return Math.hypot(px - ax - t * vx, pz - az - t * vz);
+}
+/** ¿Algún punto de la media sección desde el índice i0 queda a menos de T/2 del punzón (desplazado d)? */
+function punchHits(o, pts, i0, d) {
+  for (let i = Math.max(0, i0); i < pts.length; i++) {
+    const [x, z] = pts[i];
+    if (x >= o.x0 && x <= o.x1) {
+      const ze = sampleAt(o.env, x);
+      if (Number.isFinite(ze) && z >= ze + d && z <= o.top + d) return true; // dentro del punzón
+    }
+    if (z > o.top + d + o.lim) continue;
+    for (let j = 1; j < o.poly.length; j++) {
+      const [ax, az] = o.poly[j - 1], [bx, bz] = o.poly[j];
+      if (segDist(x, z, ax, az + d, bx, bz + d) < o.lim) return true;
+    }
+  }
+  return false;
+}
+/** Mayor giro del ala (≤ phi0) que no choca con el punzón en la posición d. */
+function maxFlange(tl, T, W, d, sb, phi0, o) {
+  const base = sectionU(tl, T, W, d).pts;
+  const i0 = Math.ceil(sb / (W / 2 / NHALF) - 1e-9);
+  const hit = (phi) => punchHits(o, applyFlange(base, sb, phi), i0, d);
+  if (!hit(phi0)) return phi0;
+  let lo = 0, hi = phi0;
+  for (let k = 0; k < 18; k++) { const m = (lo + hi) / 2; if (hit(m)) hi = m; else lo = m; }
+  return lo;
+}
+/** Tabla carrera → ángulo del ala durante la U. Planchado irreversible: el ángulo sólo puede bajar. */
+function flangeTable(tl, T, W, sb, phi0, dTop, o) {
+  const N = 40, d = [], phi = [];
+  for (let j = 0; j <= N; j++) {
+    const dj = dTop * (1 - j / N);
+    d.push(dj);
+    phi.push(Math.min(j ? phi[j - 1] : phi0, maxFlange(tl, T, W, dj, sb, phi0, o)));
+  }
+  return { d, phi };
+}
+function phiAt(f, d) {
+  const { d: D, phi } = f.table;
+  if (d >= D[0]) return f.phi0;
+  for (let j = 1; j < D.length; j++) if (d >= D[j]) { const u = (D[j - 1] - d) / Math.max(1e-9, D[j - 1] - D[j]); return phi[j - 1] + u * (phi[j] - phi[j - 1]); }
+  return phi[phi.length - 1];
+}
+
+/** Sección completa de la U en la posición d con las alas predobladas (flange = {L, R} del plan). */
+export function sectionUFull(tl, T, W, d, flange) {
+  const base = sectionU(tl, T, W, d).pts;
+  const side = (f) => (f ? applyFlange(base, f.sb, phiAt(f, d)) : base);
+  return fullFrom(side(flange?.L), side(flange?.R), tl.lower.cx);
+}
+
 // ---------- plan del proceso ----------
 const MATPROPS = {
   'acero-cr': { Sy: 280, E: 200000 }, 'acero-hr': { Sy: 250, E: 200000 }, galv: { Sy: 275, E: 200000 },
   ss304: { Sy: 290, E: 193000 }, ss430: { Sy: 310, E: 200000 }, al5052: { Sy: 195, E: 70000 }, al6061: { Sy: 276, E: 69000 },
 };
+const SIDE = { L: 'izquierdo', R: 'derecho' };
+const gardiner = (R, T, Sy, E) => { const x = (R * Sy) / (E * T); return R / (4 * x ** 3 - 3 * x + 1); };
 
 /**
- * ops: [{name, tooling: analyzeTooling(...)}] en orden; blank {W, L, T}; mat {Rm, rho, price, key}; cfg (tiempos y costos)
+ * ops: en orden; cada una es {name, tooling: analyzeTooling(...), coreSplit?} (herramental propio: U o cierre O)
+ * o {name, kind: 'prebend', side: 'L'|'R', dist, angle} (predoblez del ala en plegadora con herramental estándar).
+ * blank {W, L, T}; mat {Rm, rho, price, springback, key}; cfg (tiempos y costos).
  */
 export function planToolProcess(ops, blank, mat, cfg) {
   const { W, L, T } = blank;
   const warnings = [];
   const props = MATPROPS[mat.key] || MATPROPS['acero-cr'];
   const Sy = props.Sy, E = props.E;
-  let prevHalf = null; // curva previa (media sección)
+  let prev = null; // curvatura de las medias secciones {L, R} de la operación anterior
+  const fl = { L: null, R: null }; // alas predobladas {dist, phi°}
   const steps = [];
+  const typeOf = (op) => (op ? (op.kind === 'prebend' ? 'P' : op.tooling?.type) : null);
   for (const [k, op] of ops.entries()) {
-    const tl = op.tooling;
-    const st = { k, name: op.name, type: tl.type, tooling: tl, notes: [] };
-    if (tl.length && tl.toolLength < L) st.notes.push(`Herramental de ${tl.toolLength.toFixed(0)} mm más corto que la lámina (${L} mm).`);
-    if (tl.type === 'U') {
-      if (prevHalf) st.notes.push('La operación U espera lámina plana; se ignora la forma previa.');
+    const tl = op.kind === 'prebend' ? null : op.tooling;
+    const st = { k, name: op.name, type: typeOf(op), tooling: tl, notes: [] };
+    if (tl && tl.toolLength < L) st.notes.push(`Herramental de ${tl.toolLength.toFixed(0)} mm más corto que la lámina (${L} mm).`);
+    if (st.type === 'P') {
+      const side = op.side === 'R' ? 'R' : 'L', dist = +op.dist, ang = +op.angle;
+      const V = chooseV(T, cfg.vFactor);
+      const cmd = ang + (mat.springback ?? 1);
+      const depth = (V / 2) * Math.tan(rad(cmd / 2));
+      st.side = side;
+      st.geom = { side, dist, angle: ang, cmd, V, depth, natR: 0.156 * V, punchAngle: cfg.punchAngle };
+      st.form = { stroke: depth + 2, open: depth + 2 + cfg.approachMm };
+      st.force = tonnage(mat.Rm, T, V, L);
+      st.flBefore = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
+      if (prev) st.notes.push('El predoblez se modela sobre lámina plana (antes de la U); aquí no cambia la forma.');
+      else if (!(dist > 0 && dist < W / 2)) st.notes.push(`El ala de ${dist} mm debe ser menor que la mitad del ancho (${W / 2} mm).`);
+      else {
+        if (dist < 0.7 * V) st.notes.push(`Ala de ${dist} mm corta para V${V} (mínimo ≈ ${(0.7 * V).toFixed(0)} mm).`);
+        const f = fl[side];
+        fl[side] = f && Math.abs(f.dist - dist) < 0.5 ? { dist, phi: f.phi + ang } : { dist, phi: ang };
+        if (f && Math.abs(f.dist - dist) >= 0.5) st.notes.push(`Ya había un predoblez del lado ${SIDE[side]} a ${f.dist} mm; se reemplaza.`);
+      }
+      st.flAfter = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
+      st.final = prebendSection(W, T, st.flBefore, side, dist, rad(ang), V);
+    } else if (st.type === 'U') {
+      if (prev) st.notes.push('La operación U espera lámina plana; se ignora la forma previa.');
       const P = tl.upper, D = tl.lower;
       const clearance = (D.R - P.R);
       if (clearance < T) st.notes.push(`Holgura punzón-dado ${clearance.toFixed(2)} mm menor que el espesor (${T} mm): habrá planchado.`);
@@ -287,28 +448,64 @@ export function planToolProcess(ops, blank, mat, cfg) {
       const dContact = D.top + T - (P.cz - P.R);
       const final = sectionU(tl, T, W, 0);
       // apoyo inicial (abertura efectiva)
-      const early = sectionU(tl, T, W, dContact - 2);
-      const Veff = 2 * Math.max(10, firstSupportX(tl, T, early.alpha) - P.cx);
+      const Veff = 2 * Math.max(10, tl.lower.edgeR - P.cx);
       const F = tonsAirBend(mat.Rm, T, Veff, L) * 1.25; // + envolvimiento y fricción en paredes
       const tip = final.pts[final.pts.length - 1];
       st.form = { stroke: dContact, open: dContact + Math.max(60, tip[1] - D.top + 30) };
       st.geom = { punchR: P.R, dieR: D.R, clearance, legTop: tip[1], legX: tip[0], wrap: (final.alpha * 180) / Math.PI };
       st.force = F;
-      st.final = final.pts;
-      prevHalf = curvatureOf(final.pts);
-      // ¿cabe la U en la siguiente operación? se revisa al llegar ahí
-    } else if (tl.type === 'O') {
-      if (!prevHalf) { st.notes.push('La operación O requiere una U previa; se parte de una U ideal.'); prevHalf = curvatureOf(sectionU(fakeU(tl, T), T, W, 0).pts); }
+      // alas predobladas: el punzón puede plancharlas al envolver
+      const flange = {}, outline = punchOutline(P, T), cache = {};
+      for (const side of ['L', 'R']) {
+        const f = fl[side];
+        if (!f) continue;
+        const sb = W / 2 - f.dist, phi0 = rad(f.phi), key = `${f.dist}:${f.phi}`;
+        const table = cache[key] || (cache[key] = flangeTable(tl, T, W, sb, phi0, dContact + 1, outline));
+        flange[side] = { side, dist: f.dist, sb, phi0, table, phiEnd: table.phi[table.phi.length - 1] };
+      }
+      st.flange = flange;
+      const halves = {};
+      for (const side of ['L', 'R']) { const f = flange[side]; halves[side] = f ? applyFlange(final.pts, f.sb, f.phiEnd) : final.pts; }
+      st.final = fullFrom(halves.L, halves.R, D.cx);
+      prev = { L: curvatureOf(halves.L), R: curvatureOf(halves.R) };
+      // diagnóstico del planchado, agrupando lados iguales
+      const groups = {};
+      for (const f of Object.values(flange)) {
+        const k2 = `${f.dist}:${deg(f.phi0).toFixed(2)}:${deg(f.phiEnd).toFixed(1)}`;
+        (groups[k2] = groups[k2] || []).push(f);
+      }
+      for (const g of Object.values(groups)) {
+        const f = g[0], who = g.length > 1 ? 'ambos lados' : `lado ${SIDE[f.side]}`;
+        f.kept = f.phiEnd > f.phi0 - rad(0.3);
+        for (const f2 of g) f2.kept = f.kept;
+        if (f.kept) { st.notes.push(`Predoblez ${who}: se conserva ${deg(f.phi0).toFixed(1)}°.`); continue; }
+        const K = applyFlange(final.pts, f.sb, 0)[Math.round(f.sb / (W / 2 / NHALF))];
+        const inDie = K[1] < D.top;
+        // ala máxima que conservaría el predoblez completo con este punzón
+        let lo = 0, hi = f.dist;
+        for (let it = 0; it < 14; it++) {
+          const m = (lo + hi) / 2, sbm = W / 2 - m;
+          const t2 = flangeTable(tl, T, W, sbm, f.phi0, dContact + 1, outline);
+          if (t2.phi[t2.phi.length - 1] > f.phi0 - rad(0.3)) lo = m; else hi = m;
+        }
+        for (const f2 of g) f2.maxDist = lo;
+        st.notes.push(`Planchado del predoblez (${who}): ${deg(f.phi0).toFixed(1)}° → ≈${deg(f.phiEnd).toFixed(1)}°.`);
+        warnings.push(`${st.name}: el punzón plancha el predoblez ${g.length > 1 ? 'de' : 'del'} ${who} de ${deg(f.phi0).toFixed(0)}° a ≈${deg(f.phiEnd).toFixed(1)}°`
+          + ` — el ala de ${f.dist} mm queda contra el cuerpo recto del punzón${inDie ? ' y la línea de doblez termina dentro del dado' : ''}.`
+          + ` Con este punzón sólo se conserva completo en alas ≤ ${lo.toFixed(0)} mm; para ${f.dist} mm el punzón necesita alivio en esa zona.`);
+      }
+    } else if (st.type === 'O') {
+      if (!prev) { st.notes.push('La operación O requiere una U previa; se parte de una U ideal.'); const c = curvatureOf(sectionU(fakeU(tl, T), T, W, 0).pts); prev = { L: c, R: c }; }
       tl.closeR = (tl.lower.R + tl.upper.R) / 2 - T / 2;
       const Rm = tl.closeR;
       const circ = TAU * Rm;
       const seam = circ - W;
-      st.prev = prevHalf;
-      const s0 = sectionO(tl, T, W, prevHalf, 0);
-      const s1 = sectionO(tl, T, W, prevHalf, 1);
+      st.prev = prev.R; st.prevL = prev.L;
+      const s0 = sectionOFull(tl, T, W, prev.L, prev.R, 0);
+      const s1 = sectionOFull(tl, T, W, prev.L, prev.R, 1);
       // carrera: desde el contacto con las puntas hasta cerrar
       let maxGap = 0;
-      for (let i = 0; i <= 40; i++) maxGap = Math.max(maxGap, sectionO(tl, T, W, prevHalf, i / 40).dieGap);
+      for (let i = 0; i <= 40; i++) maxGap = Math.max(maxGap, sectionOFull(tl, T, W, prev.L, prev.R, i / 40).dieGap);
       st.form = { stroke: maxGap, open: maxGap + 60 };
       // fuerza: mecanismo de articulaciones plásticas (cierre) + compresión si la costura se cierra
       const Mp = (mat.Rm * T * T * L) / 4; // N·mm (esfuerzo de flujo ≈ resistencia última)
@@ -316,9 +513,7 @@ export function planToolProcess(ops, blank, mat, cfg) {
       if (seam < 0) { F += (2 * Sy * T * L) / 9806.65; st.notes.push(`La lámina excede la circunferencia de la cavidad por ${(-seam).toFixed(2)} mm: el cierre comprime el tubo (fuerza alta).`); }
       st.force = F;
       // recuperación elástica del anillo (Gardiner)
-      const x = (Rm * Sy) / (E * T);
-      const ratio = 4 * x ** 3 - 3 * x + 1; // Ri/Rf
-      const Rf = Rm / ratio;
+      const Rf = gardiner(Rm, T, Sy, E);
       const openAngle = TAU - (W / Rf);
       st.geom = {
         upperR: tl.upper.R, dieR: tl.lower.R, closeR: Rm, OD: 2 * (Rm + T / 2), ID: 2 * (Rm - T / 2), seam,
@@ -327,32 +522,46 @@ export function planToolProcess(ops, blank, mat, cfg) {
       if (tl.core) {
         const ID = Rm - T / 2;
         st.geom.coreClear = ID - tl.core.r;
+        st.geom.coreSplit = !!op.coreSplit;
         if (tl.core.r > ID + 0.05) st.notes.push(`El mandril (R${tl.core.r.toFixed(2)}) es mayor que el radio interior final (R${ID.toFixed(2)}).`);
         // la U de entrada: ancho interior
-        const legX = Math.abs(s0.pts[s0.pts.length - 1][0] - tl.lower.cx) - T / 2;
-        if (legX < tl.core.r) st.notes.push(`El mandril no entra por arriba en la U (interior ±${legX.toFixed(1)} mm vs R${tl.core.r.toFixed(1)}): se inserta axialmente.`);
+        const tipR = s0.pts[s0.pts.length - 1];
+        const legX = Math.abs(tipR[0] - tl.lower.cx) - T / 2;
+        if (legX < tl.core.r) st.notes.push(`El mandril no entra por arriba en la U (interior ±${legX.toFixed(1)} mm vs R${tl.core.r.toFixed(1)}): se inserta axialmente${op.coreSplit ? ', una mitad por cada extremo' : ''}.`);
         st.coreAxial = legX < tl.core.r;
+        // holgura de entrada: la U abre por recuperación elástica y se asienta en el dado inferior
+        const u = steps.findLast?.((s) => s.type === 'U') ?? [...steps].reverse().find((s) => s.type === 'U');
+        if (u) {
+          const RuF = gardiner(u.geom.punchR + T / 2, T, Sy, E);
+          st.geom.coreEntry = Math.min(RuF + T / 2, tl.lower.R) - T - tl.core.r;
+          if (st.geom.coreEntry < 0) st.notes.push(`El mandril interfiere ${(-st.geom.coreEntry).toFixed(2)} mm con la U al entrar: requiere entrada cónica o calibrar la U.`);
+        }
       }
       st.final = s1.pts;
-      prevHalf = curvatureOf(s1.pts);
+      const n = NHALF;
+      prev = { L: curvatureOf(s1.pts.slice(0, n + 1).reverse().map(([x, z]) => [2 * tl.lower.cx - x, z])), R: curvatureOf(s1.pts.slice(n)) };
     } else {
-      st.notes.push('No se reconoció el tipo de operación (se esperan U o cierre O).');
+      st.notes.push('No se reconoció el tipo de operación (se esperan predoblez, U o cierre O).');
       st.force = 0; st.form = { stroke: 0, open: 60 };
     }
     // tiempos
+    const prevType = k > 0 ? steps[k - 1].type : null, nextType = typeOf(ops[k + 1]);
     const t = {};
-    t.load = k === 0 ? cfg.load * 1.6 : cfg.load * 1.3; // lámina larga
-    t.core = tl.core && tl.type === 'O' ? 2 * (1.5 + (tl.core.length + 100) / 250) : 0; // entrar + salir
+    t.load = k === 0 ? cfg.load * 1.6 : st.type === 'P' && prevType === 'P' ? cfg.rotate * 1.5 : cfg.load * 1.3; // lámina larga; entre predobleces se gira 180°
+    const coreLen = tl?.core ? (op.coreSplit ? tl.core.length / 2 : tl.core.length) : 0;
+    t.core = st.type === 'O' && tl.core ? 2 * (1.5 + (coreLen + 100) / 250) : 0; // entrar + salir (las dos mitades a la vez)
     t.approach = Math.max(0, st.form.open - st.form.stroke) / cfg.vFast;
     t.form = st.form.stroke / cfg.vBend;
-    t.dwell = cfg.dwell + 0.5;
+    t.dwell = st.type === 'P' ? cfg.dwell : cfg.dwell + 0.5;
     t.ret = st.form.open / cfg.vReturn;
-    t.unload = k === ops.length - 1 ? cfg.unload * 1.5 : cfg.unload;
+    t.unload = st.type === 'P' && nextType === 'P' ? 0 : k === ops.length - 1 ? cfg.unload * 1.5 : cfg.unload;
     t.total = t.load + t.core + t.approach + t.form + t.dwell + t.ret + t.unload;
     st.t = t;
     if (st.force > cfg.machineTons) warnings.push(`${st.name}: fuerza estimada ${st.force.toFixed(1)} t excede la capacidad de ${cfg.machineTons} t.`);
     steps.push(st);
   }
+  // preparaciones: cada herramental propio es una; los predobleces comparten punzón y matriz estándar
+  const setups = new Set(steps.map((s) => (s.type === 'P' ? 'std' : `op${s.k}`))).size;
   const cycleRaw = steps.reduce((a, s) => a + s.t.total, 0);
   const cycle = cycleRaw / (cfg.efficiency / 100);
   const blankMassKg = (W * L * T / 1e6) * mat.rho; // mm³ → dm³(L) * kg/L
@@ -360,29 +569,26 @@ export function planToolProcess(ops, blank, mat, cfg) {
   const cutCost = cfg.includeCut ? ((2 * (W + L)) / 1000) * cfg.cutPerM : 0;
   const rateH = cfg.machineRate + cfg.operatorRate;
   const formCost = (cycle / 3600) * rateH;
-  const setupCost = ((cfg.setupMin * steps.length) / 60) * rateH / Math.max(1, cfg.batch);
+  const setupCost = ((cfg.setupMin * setups) / 60) * rateH / Math.max(1, cfg.batch);
   const subtotal = materialCost + cutCost + formCost + setupCost;
   const price = subtotal * (1 + cfg.margin / 100);
   return {
-    steps, warnings: [...ops.flatMap((o) => o.tooling.warnings), ...warnings], cycleRaw, cycle,
+    steps, setups, warnings: [...ops.flatMap((o) => o.tooling?.warnings || []), ...warnings], cycleRaw, cycle,
     piecesPerHour: cycle > 0 ? 3600 / cycle : 0, maxTons: Math.max(0, ...steps.map((s) => s.force)),
     blankMassKg, massKg: blankMassKg,
-    cost: { material: materialCost, cut: cutCost, bend: formCost, setup: setupCost, subtotal, price, batchTotal: price * cfg.batch, batchHours: (cfg.setupMin * steps.length) / 60 + (cycle * cfg.batch) / 3600 },
+    cost: { material: materialCost, cut: cutCost, bend: formCost, setup: setupCost, subtotal, price, batchTotal: price * cfg.batch, batchHours: (cfg.setupMin * setups) / 60 + (cycle * cfg.batch) / 3600 },
   };
 }
 
 function tonsAirBend(Rm, T, V, Lmm) { return (1.42 * (Rm / 9.81) * T * T / V) * (Lmm / 1000); }
-function firstSupportX(tl, T, alpha) {
-  // primer punto de apoyo del dado sobre la línea (aprox.: borde de la cavidad + radio de entrada)
-  void T; void alpha;
-  return tl.lower.edgeR;
-}
 function fakeU(tl, T) {
   return { lower: tl.lower, upper: { R: tl.lower.R - T * 1.4, cx: tl.lower.cx, cz: tl.lower.cz } };
 }
 
-/** Media sección → sección completa simétrica, del borde izquierdo al derecho. */
-export function fullSection(half, cx) {
-  const left = half.slice(1).reverse().map(([x, z]) => [2 * cx - x, z]);
-  return [...left, ...half];
+/** Medias secciones (izquierda y derecha, ambas desde el centro hacia el borde) → sección completa del borde izq. al der. */
+function fullFrom(halfL, halfR, cx) {
+  const left = halfL.slice(1).reverse().map(([x, z]) => [2 * cx - x, z]);
+  return [...left, ...halfR];
 }
+/** Media sección → sección completa simétrica, del borde izquierdo al derecho. */
+export function fullSection(half, cx) { return fullFrom(half, half, cx); }
