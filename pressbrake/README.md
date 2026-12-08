@@ -20,7 +20,7 @@ Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en
 1. Captura ancho, largo y espesor de la lámina (blank).
 2. **+ Predoblez** (opcional): predoblez del borde en la plegadora con punzón estándar y matriz V:
    lado, **zona** (los primeros N mm desde el borde: arco + ala recta), ángulo y **radio del punzón** (0 = punzón
-   agudo, radio natural ≈ 0.156·V; p. ej. R15 para un predoblez de radio grande). La V se elige para que el ala quede
+   agudo, radio natural ≈ 0.156·V; p. ej. R22 para un predoblez de radio grande). La V se elige para que el ala quede
    apoyada en el hombro de la matriz (tope ≥ 0.7·V); el comando compensa la recuperación elástica (Gardiner) y el
    radio interior abre tras la recuperación. Para ambos lados se agregan dos operaciones; entre ellas el operador gira
    la lámina 180° (una sola preparación para las dos).
@@ -40,8 +40,8 @@ costo por pieza. La sección se calcula en deformación plana (2D) y se extruye 
 Si existe `samples/tools/manifest.json` (no se versiona: herramental de clientes) se ofrece como ejemplo y puede abrirse al inicio:
 ```json
 { "autostart": true, "blank": { "W": 245, "L": 1215, "T": 3.5 },
-  "ops": [ { "name": "Predoblez izq.", "kind": "prebend", "side": "L", "dist": 25, "angle": 20, "radius": 15 },
-           { "name": "Predoblez der.", "kind": "prebend", "side": "R", "dist": 25, "angle": 20, "radius": 15 },
+  "ops": [ { "name": "Predoblez izq.", "kind": "prebend", "side": "L", "dist": 25, "angle": 20, "radius": 22 },
+           { "name": "Predoblez der.", "kind": "prebend", "side": "R", "dist": 25, "angle": 20, "radius": 22 },
            { "name": "U forming", "file": "samples/tools/U.stp" },
            { "name": "O forming", "file": "samples/tools/O.stp", "coreSplit": true } ] }
 ```

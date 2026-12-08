@@ -530,7 +530,7 @@ export function planToolProcess(ops, blank, mat, cfg) {
         const f = g[0], who = g.length > 1 ? 'ambos lados' : `lado ${SIDE[f.side]}`;
         f.kept = f.phiEnd > f.phi0 - rad(0.3);
         for (const f2 of g) f2.kept = f.kept;
-        if (f.kept) { st.notes.push(`Predoblez ${who}: se conserva ${deg(f.phi0).toFixed(1)}°.`); continue; }
+        if (f.kept) { st.notes.push(`✓ Predoblez ${who}: se conserva ${deg(f.phi0).toFixed(1)}°.`); continue; }
         const K = final.pts[Math.round(f.sb / (W / 2 / NHALF))];
         const inDie = K[1] < D.top;
         // zona máxima (desde el borde) que conservaría el predoblez completo con este punzón

@@ -27,8 +27,8 @@ const state = {
   tools: {
     blank: { W: 245, L: 1215, T: 3.5 },
     ops: [
-      { kind: 'prebend', name: 'Predoblez lado izquierdo', side: 'L', dist: 25, angle: 20, radius: 15 },
-      { kind: 'prebend', name: 'Predoblez lado derecho', side: 'R', dist: 25, angle: 20, radius: 15 },
+      { kind: 'prebend', name: 'Predoblez lado izquierdo', side: 'L', dist: 25, angle: 20, radius: 22 },
+      { kind: 'prebend', name: 'Predoblez lado derecho', side: 'R', dist: 25, angle: 20, radius: 22 },
       { name: 'U forming', file: null, tooling: null }, { name: 'O forming', file: null, tooling: null, coreSplit: true },
     ],
   },
@@ -578,7 +578,7 @@ function renderResults() {
   const rows = p.steps.map((st, i) => {
     const b = st.bend;
     const main = `<tr data-step="${i}"><td>${st.step}</td><td>${(180 - deg(b.theta)).toFixed(1)}°</td><td>${b.rIn.toFixed(1)}</td><td>${b.length.toFixed(0)}</td><td>${st.flangeMin.toFixed(1)}</td><td>${st.tool.tons.toFixed(1)}</td><td>${st.tool.thetaCmd.toFixed(1)}°</td><td>${st.handling.kind}</td><td>${st.t.total.toFixed(1)}</td></tr>`;
-    return main + (st.notes.length ? `<tr class="note"><td></td><td colspan="8">⚠ ${st.notes.join(' · ')}</td></tr>` : '');
+    return main + (st.notes.length ? `<tr class="note"><td></td><td colspan="8">${st.notes.every((n) => n.startsWith('✓')) ? '' : '⚠ '}${st.notes.join(' · ')}</td></tr>` : '');
   }).join('');
   $('seqTable').innerHTML = `<tr><th>#</th><th>Ángulo</th><th>Ri</th><th>Largo</th><th>Ala mín</th><th>t</th><th>Comando</th><th>Manip.</th><th>s</th></tr>${rows}`;
   lastRow = -2;
@@ -860,7 +860,7 @@ function renderToolResults() {
   $('hSeq').textContent = 'Operaciones';
   const seq = p.steps.map((s, i) => {
     const main = `<tr data-step="${i}"><td>${i + 1}</td><td>${s.name}</td><td>${s.type}</td><td>${s.form.stroke.toFixed(1)}</td><td>${s.force.toFixed(1)}</td><td>${s.t.core ? (s.geom.coreSplit ? '½ + ½' : 'sí') : '—'}</td><td>${s.t.total.toFixed(1)}</td></tr>`;
-    return main + (s.notes.length ? `<tr class="note"><td></td><td colspan="6">⚠ ${s.notes.join(' · ')}</td></tr>` : '');
+    return main + (s.notes.length ? `<tr class="note"><td></td><td colspan="6">${s.notes.every((n) => n.startsWith('✓')) ? '' : '⚠ '}${s.notes.join(' · ')}</td></tr>` : '');
   }).join('');
   $('seqTable').innerHTML = `<tr><th>#</th><th>Operación</th><th>Tipo</th><th>Carrera mm</th><th>Fuerza t</th><th>Mandril</th><th>s</th></tr>${seq}`;
   lastRow = -2;
@@ -896,7 +896,7 @@ $('tpAddPre').addEventListener('click', () => {
   // los predobleces van antes de la U: se insertan tras el último predoblez inicial
   const ops = state.tools.ops, at = ops.findIndex((o) => !isPre(o)), i = at < 0 ? ops.length : at;
   const side = i > 0 && isPre(ops[i - 1]) && ops[i - 1].side === 'L' ? 'R' : 'L';
-  ops.splice(i, 0, { kind: 'prebend', name: `Predoblez lado ${SIDE_NAME[side]}`, side, dist: 25, angle: 20, radius: 15 });
+  ops.splice(i, 0, { kind: 'prebend', name: `Predoblez lado ${SIDE_NAME[side]}`, side, dist: 25, angle: 20, radius: 22 });
   renderToolPanel();
 });
 $('tpDemo').addEventListener('click', () => { $('toolPanel').hidden = true; loadToolsDemo(); });
