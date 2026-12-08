@@ -119,6 +119,23 @@ function punchShape(angleDeg, halfBody, height, tipR = 0.6) {
   return s;
 }
 // perfil de la matriz en V — parte superior en y = 0
+/** Punzón de nariz redonda (radio R): punta en y = 0, cuerpo de ancho 2R, espiga al portaherramientas. */
+function radiusPunchShape(R, halfBody, height) {
+  const s = new THREE.Shape(), hb = Math.max(R, halfBody);
+  s.moveTo(-R, R);
+  s.absarc(0, R, R, Math.PI, 2 * Math.PI, false);
+  s.lineTo(hb, R);
+  s.lineTo(hb, height - 30);
+  s.lineTo(halfBody + 4, height - 26);
+  s.lineTo(halfBody + 4, height);
+  s.lineTo(-halfBody - 4, height);
+  s.lineTo(-halfBody - 4, height - 26);
+  s.lineTo(-hb, height - 30);
+  s.lineTo(-hb, R);
+  s.closePath();
+  return s;
+}
+
 function dieShape(V, height, width) {
   const s = new THREE.Shape();
   const hw = width / 2, depthV = V * 0.55, rs = Math.min(1.5, V * 0.08);
@@ -368,8 +385,8 @@ export class PressBrake {
     this.beacon = beacon;
   }
 
-  /** Coloca punzón y matriz para V y largo de doblez dados. */
-  setTools(V, length) {
+  /** Coloca punzón y matriz para V y largo de doblez dados (noseR > 0: punzón de radio). */
+  setTools(V, length, noseR = 0) {
     const M = this.mat, c = this.cfg;
     c.V = V;
     this.toolGroup.clear();
@@ -379,7 +396,7 @@ export class PressBrake {
     let rem = Math.max(20, Math.floor(length / 5) * 5);
     const std = [200, 100, 50, 40, 20, 15, 10, 5];
     while (rem > 0) { const s = std.find((x) => x <= rem) || 5; segs.push(s); rem -= s; }
-    const pshape = punchShape(c.punchAngle, c.punchHalfBody, c.punchHeight);
+    const pshape = noseR > 0 ? radiusPunchShape(noseR, c.punchHalfBody, c.punchHeight) : punchShape(c.punchAngle, c.punchHalfBody, c.punchHeight);
     let x = -segs.reduce((a, b) => a + b, 0) / 2;
     for (const s of segs) {
       const m = extrudeX(pshape, s - 0.4, M.tool);

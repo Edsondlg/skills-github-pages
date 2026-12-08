@@ -2,7 +2,7 @@
 // Z = dirección de prensa, herramientas en posición cerrada (convención de AutoForm).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeTooling, planToolProcess, sectionU, sectionO, curvatureOf, prebendSection, flangedFlat, sectionUFull } from '../js/toolform.js';
+import { analyzeTooling, planToolProcess, sectionU, sectionO, curvatureOf, prebendSection, flangedFlat, sectionUFull, bendDepth } from '../js/toolform.js';
 import { MATERIALS, DEFAULTS, chooseV, tonnage } from '../js/process.js';
 
 const T = 3.5, W = 245, L = 1215;
@@ -100,8 +100,8 @@ test('predoblez en plegadora: sección al aire sobre la V', () => {
   assert.ok(Math.abs(flat[0][0] + 60) < 1e-9 && Math.abs(flat[flat.length - 1][0] - (W - 60)) < 1e-9, 'ala de 60 mm hacia el tope');
   assert.ok(flat.every((p) => Math.abs(p[1] - T / 2) < 1e-9), 'plana sobre la matriz');
   const bent = prebendSection(W, T, {}, 'L', 60, beta, V);
-  // ambos brazos suben beta/2; el punto de doblez baja (V/2)·tan(beta/2)
-  const Kz = T / 2 - (V / 2) * Math.tan(beta / 2);
+  // ambos brazos suben beta/2 apoyados en los hombros de la V
+  const Kz = T / 2 - bendDepth(V, T, 0, beta / 2);
   assert.ok(Math.min(...bent.map((p) => p[1])) >= Kz - 1e-9);
   const back = bent[0], front = bent[bent.length - 1];
   assert.ok(Math.abs(Math.atan2(back[1] - Kz, -back[0]) - beta / 2) < 1e-9 && Math.abs(Math.atan2(front[1] - Kz, front[0]) - beta / 2) < 1e-9);
@@ -114,11 +114,31 @@ test('predoblez en plegadora: sección al aire sobre la V', () => {
   assert.ok(Math.abs(len - W) < 0.05, `longitud ${len}`); // la esquina cae entre muestras
 });
 
+test('predoblez con punzón de radio: la zona curva envuelve la nariz', () => {
+  const V = 25, R = 15, rm = R + T / 2, beta = (20 * Math.PI) / 180, arcLen = rm * beta, sc = 22;
+  const sec = prebendSection(W, T, {}, 'L', sc, beta, V, arcLen);
+  // los puntos de la zona curva están sobre el radio medio rm, centrado sobre el eje del punzón
+  const yc = T / 2 - bendDepth(V, T, rm, beta / 2) + rm;
+  const ds = W / (sec.length - 1);
+  let inArc = 0;
+  sec.forEach(([x, z], i) => { if (Math.abs(i * ds - sc) < arcLen / 2 - 1e-9) { inArc++; assert.ok(Math.abs(Math.hypot(x, z - yc) - rm) < 1e-9); } });
+  assert.ok(inArc >= 3, `puntos en el arco ${inArc}`);
+  // la fibra exterior apoya en el hombro de la V (V/2, 0) y la longitud se conserva
+  const back = sec[0], a = beta / 2;
+  const dOut = (back[0] + (V / 2)) * Math.sin(a) + (back[1] - 0) * Math.cos(a); // distancia firmada del hombro a la línea media del brazo
+  assert.ok(Math.abs(Math.abs(dOut) - T / 2) < 1e-6, `brazo sobre el hombro ${dOut}`);
+  assert.ok(Math.abs(curvatureOf(sec).ds.reduce((p, q) => p + q, 0) - W) < 0.05);
+  // zona de 25 mm del borde: arco + ala recta, longitud conservada
+  const z = flangedFlat(W, { R: { dist: 25, phi: 20, arc: arcLen } });
+  assert.ok(Math.abs(curvatureOf(z).ds.reduce((p, q) => p + q, 0) - W) < 0.05);
+  assert.ok(z.slice(0, z.length - 1 - Math.ceil(25 / ds)).every((p) => p[1] === 0), 'fuera de los 25 mm sigue plana');
+});
+
 test('predoblez de ambos lados → U (planchado por el punzón) → O con mandril partido', () => {
   const mat = { ...MATERIALS['acero-cr'], key: 'acero-cr' };
   const ops = [
     { name: 'Pre L', kind: 'prebend', side: 'L', dist: 60, angle: 20 },
-    { name: 'Pre R', kind: 'prebend', side: 'R', dist: 60, angle: 20 },
+    { name: 'Pre R', kind: 'prebend', side: 'R', dist: 60, angle: 20 }, // sin radio: radio natural de la V
     { name: 'U', tooling: uTools }, { name: 'O', tooling: oTools, coreSplit: true },
   ];
   const plan = planToolProcess(ops, { W, L, T }, mat, DEFAULTS);
@@ -127,7 +147,10 @@ test('predoblez de ambos lados → U (planchado por el punzón) → O con mandri
   const V = chooseV(T, DEFAULTS.vFactor);
   assert.equal(p1.geom.V, V);
   assert.ok(Math.abs(p1.force - tonnage(mat.Rm, T, V, L)) < 1e-9);
-  assert.ok(Math.abs(p1.geom.depth - (V / 2) * Math.tan(((20 + mat.springback) * Math.PI) / 360)) < 1e-9);
+  const g = p1.geom, rad = (d) => (d * Math.PI) / 180;
+  assert.ok(Math.abs(g.radius - 0.156 * V) < 1e-9 && g.cmd > 20 && g.cmd < 21);
+  assert.ok(Math.abs(g.depth - bendDepth(V, T, g.radius + T / 2, rad(g.cmd) / 2)) < 1e-9);
+  assert.ok(Math.abs(g.arc - (g.radius + T / 2) * rad(g.cmd)) < 1e-9 && Math.abs(g.gauge - (60 - g.arc / 2)) < 1e-9);
   // entre predobleces se gira la lámina (sin descarga intermedia); una sola preparación para ambos
   assert.equal(p1.t.unload, 0);
   assert.equal(p2.t.load, DEFAULTS.rotate * 1.5);
@@ -162,4 +185,21 @@ test('predoblez: se conserva si el ala queda por encima del cuerpo del punzón',
   assert.ok(kept.kept && Math.abs(kept.phiEnd - kept.phi0) < 1e-12, 'ala corta conserva 20°');
   assert.ok(!ironed.kept && ironed.phiEnd < ironed.phi0 / 2, `ala larga planchada ${(ironed.phiEnd * 180) / Math.PI}°`);
   assert.ok(ironed.maxDist > 15 && ironed.maxDist < 30, `ala máxima ${ironed.maxDist}`);
+});
+
+test('predoblez R15 en los primeros 25 mm: V que apoya el ala, recuperación abre el radio', () => {
+  const mat = { ...MATERIALS['acero-cr'], key: 'acero-cr' };
+  const plan = planToolProcess([
+    { name: 'Pre L', kind: 'prebend', side: 'L', dist: 25, angle: 20, radius: 15 },
+    { name: 'Pre R', kind: 'prebend', side: 'R', dist: 25, angle: 20, radius: 15 },
+    { name: 'U', tooling: uTools }], { W, L, T }, mat, DEFAULTS);
+  const g = plan.steps[0].geom;
+  assert.equal(g.radius, 15);
+  assert.ok(g.gauge > 20 && g.gauge < 25, `tope ${g.gauge}`);
+  assert.ok(g.gauge >= 0.7 * g.V && g.V < chooseV(T, DEFAULTS.vFactor), `V${g.V} reducida para apoyar el ala`);
+  assert.ok(g.rFinal > g.radius && g.cmd > g.angle, 'la recuperación abre radio y ángulo');
+  assert.ok(Math.abs(plan.steps[0].force - tonnage(mat.Rm, T, g.V, L)) < 1e-9);
+  assert.deepEqual(plan.steps[0].notes, []);
+  // la U recibe la zona curva de cada lado
+  for (const f of Object.values(plan.steps[2].flange)) assert.ok(Math.abs(f.arc - g.arc) < 1e-9 && Math.abs(f.sb - (W / 2 - 25)) < 1e-9);
 });

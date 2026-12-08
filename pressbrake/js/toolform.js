@@ -2,7 +2,7 @@
 // Convención de entrada: Z = dirección de prensa, el eje más largo de X/Y = largo de la pieza.
 // La lámina se modela como sección 2D (deformación plana) extruida a lo largo del herramental.
 // Funciona en navegador y en Node.
-import { chooseV, tonnage } from './process.js';
+import { chooseV, tonnage, STD_V } from './process.js';
 
 const TAU = Math.PI * 2;
 const rad = (d) => (d * Math.PI) / 180;
@@ -189,7 +189,8 @@ export const NHALF = 90;
 
 /**
  * U: punzón (círculo) empujando la lámina plana dentro del dado; ala recta apoyada en el dado.
- * fl (opcional) = {sb, phi}: ala predoblada a partir de la longitud de arco sb (desde el centro), girada phi hacia dentro.
+ * fl (opcional) = {sb, phi, arc}: predoblez que empieza a la longitud de arco sb (desde el centro), zona curva de largo arc
+ * y ala recta girada phi hacia dentro.
  */
 export function sectionU(op, T, W, d, fl) {
   // d = desplazamiento del punzón sobre su posición cerrada (0 = fondo)
@@ -228,24 +229,26 @@ export function sectionU(op, T, W, d, fl) {
       pts.push([tx + (s - arc) * Math.cos(alpha), tz + (s - arc) * Math.sin(alpha)]);
     }
   }
-  return { pts: fl ? applyFlange(pts, fl.sb, fl.phi) : pts, base: pts, alpha, contact: pcz - a < zFlat };
+  return { pts: fl ? applyFlange(pts, fl.sb, fl.phi, fl.arc) : pts, base: pts, alpha, contact: pcz - a < zFlat };
 }
 
-/** Gira rígidamente (antihorario: hacia dentro en la media sección derecha) los puntos más allá de la longitud de arco sb. */
-export function applyFlange(pts, sb, phi) {
+/**
+ * Predoblez sobre una media sección (desde el centro hacia el borde): a partir de la longitud de arco sb, una zona curva
+ * de largo arc gira gradualmente hasta phi (antihorario: hacia dentro en la media sección derecha) y sigue un ala recta.
+ * arc = 0: quiebre. Se reintegra la curva conservando la longitud.
+ */
+export function applyFlange(pts, sb, phi, arc = 0) {
   if (!(phi > 1e-9)) return pts;
-  const out = pts.map((p) => p.slice());
-  const c = Math.cos(phi), sn = Math.sin(phi);
-  let s = 0, K = null;
+  const g = arc > 1e-9 ? (u) => phi * Math.min(1, Math.max(0, (u - sb) / arc)) : (u) => (u >= sb ? phi : 0);
+  const out = [pts[0].slice()];
+  let s = 0, x = pts[0][0], z = pts[0][1];
   for (let i = 1; i < pts.length; i++) {
     const [x0, z0] = pts[i - 1], [x1, z1] = pts[i];
-    const l = Math.hypot(x1 - x0, z1 - z0);
-    if (!K && s + l >= sb) { const f = (sb - s) / (l || 1); K = [x0 + f * (x1 - x0), z0 + f * (z1 - z0)]; }
+    const l = Math.hypot(x1 - x0, z1 - z0), th = Math.atan2(z1 - z0, x1 - x0);
+    if (s + l <= sb) { x += x1 - x0; z += z1 - z0; }
+    else for (let k = 0; k < 8; k++) { const t = th + g(s + ((k + 0.5) * l) / 8); x += (l / 8) * Math.cos(t); z += (l / 8) * Math.sin(t); }
     s += l;
-    if (K && s > sb) {
-      const dx = x1 - K[0], dz = z1 - K[1];
-      out[i] = [K[0] + dx * c - dz * sn, K[1] + dx * sn + dz * c];
-    }
+    out.push([x, z]);
   }
   return out;
 }
@@ -291,43 +294,83 @@ export function sectionOFull(op, T, W, prevL, prevR, u) {
   return { pts: fullFrom(l.pts, r.pts, op.lower.cx), dieGap: Math.max(l.dieGap, r.dieGap) };
 }
 
-// ---------- predoblez de alas (plegadora con punzón y matriz V estándar) ----------
-/** Punto de la lámina plana con alas predobladas, a longitud de arco s desde el borde izquierdo (cuerpo en z = 0, centro en x = 0). */
+// ---------- predoblez de alas (plegadora con punzón de radio y matriz V estándar) ----------
+/** Desplazamiento [dx, dz] a lo largo de una zona predoblada f = {phi°, arc}, t mm desde su inicio hacia el borde. */
+function zonePoint(f, t) {
+  const p = rad(f.phi), a = f.arc || 0;
+  if (t <= 0) return [t, 0];
+  if (a > 1e-9 && p > 1e-9) {
+    const r = a / p;
+    if (t <= a) return [r * Math.sin(t / r), r * (1 - Math.cos(t / r))];
+    return [r * Math.sin(p) + (t - a) * Math.cos(p), r * (1 - Math.cos(p)) + (t - a) * Math.sin(p)];
+  }
+  return [t * Math.cos(p), t * Math.sin(p)];
+}
+/**
+ * Punto de la lámina plana con zonas predobladas, a longitud de arco s desde el borde izquierdo (cuerpo en z = 0,
+ * centro en x = 0). fl = {L: {dist, phi°, arc}, R: …}: la zona ocupa los primeros `dist` mm desde el borde (curva de
+ * largo arc del lado del centro y ala recta hasta el borde).
+ */
 function flatPoint(W, fl, s) {
   const bL = fl?.L ? fl.L.dist : -1, bR = fl?.R ? W - fl.R.dist : W + 1;
-  if (s < bL) { const p = rad(fl.L.phi), r = bL - s; return [bL - W / 2 - r * Math.cos(p), r * Math.sin(p)]; }
-  if (s > bR) { const p = rad(fl.R.phi), r = s - bR; return [bR - W / 2 + r * Math.cos(p), r * Math.sin(p)]; }
+  if (s < bL) { const [dx, dz] = zonePoint(fl.L, bL - s); return [bL - W / 2 - dx, dz]; }
+  if (s > bR) { const [dx, dz] = zonePoint(fl.R, s - bR); return [bR - W / 2 + dx, dz]; }
   return [s - W / 2, 0];
 }
 
-/** Sección completa (borde izq. → der.) de la lámina plana con alas predobladas. fl = {L: {dist, phi°}, R: …}. */
+/** Sección completa (borde izq. → der.) de la lámina plana con alas predobladas. */
 export function flangedFlat(W, fl) {
   const M = 2 * NHALF + 1;
   return Array.from({ length: M }, (_, i) => flatPoint(W, fl, (W * i) / (M - 1)));
 }
 
 /**
- * Sección en la plegadora durante el predoblez del lado `side` a `dist` mm del borde con ángulo de doblez beta (rad).
- * Marco de la máquina: x hacia el operador (el ala a doblar queda atrás, contra el tope), z hacia arriba, cara de la
- * matriz en z = 0, línea de doblez en x = 0. Doblado al aire: ambos brazos suben beta/2 apoyados en los hombros de la V.
+ * Penetración bajo la cara de la matriz (fibra exterior) para un doblez al aire de semiángulo a, con la lámina
+ * envolviendo un radio medio r y apoyada en los hombros de la V.
  */
-export function prebendSection(W, T, fl, side, dist, beta, V) {
+export function bendDepth(V, T, r, a) { return (V / 2) * Math.tan(a) - (r + T / 2) * (1 / Math.cos(a) - 1); }
+
+/**
+ * Sección en la plegadora durante el predoblez del lado `side`. sc = distancia del borde al eje del punzón; beta = ángulo
+ * de doblez (rad); arcLen = largo de la zona curva (fibra media, centrada en el eje del punzón; 0 = quiebre).
+ * Marco de la máquina: x hacia el operador (el lado a doblar queda atrás, contra el tope), z hacia arriba, cara de la
+ * matriz en z = 0, eje del punzón en x = 0. Doblado al aire: ambos brazos suben beta/2 apoyados en los hombros de la V.
+ */
+export function prebendSection(W, T, fl, side, sc, beta, V, arcLen = 0) {
   const M = 2 * NHALF + 1;
-  const sb = side === 'R' ? W - dist : dist;
+  const sb = side === 'R' ? W - sc : sc;
   const K = flatPoint(W, fl, sb);
   const mir = side === 'R' ? -1 : 1;
-  const a = beta / 2, y0 = T / 2 - (V / 2) * Math.tan(a);
+  const bent = beta > 1e-9, a = bent ? beta / 2 : 0;
+  const L = bent ? arcLen : 0, r = L > 1e-9 ? L / beta : 0;
+  const y0 = T / 2 - (bent ? bendDepth(V, T, r, a) : 0);
   const out = [];
   for (let i = 0; i < M; i++) {
     const s = (W * i) / (M - 1);
     const [x, z] = flatPoint(W, fl, s);
-    const dx = (x - K[0]) * mir, dz = z - K[1];
-    const back = side === 'R' ? s > sb : s < sb;
-    const th = back ? -a : a;
-    const c = Math.cos(th), sn = Math.sin(th);
-    out.push([dx * c - dz * sn, y0 + dx * sn + dz * c]);
+    const qx = (x - K[0]) * mir, qz = z - (bent ? K[1] : 0);
+    const sig = side === 'R' ? sb - s : s - sb; // distancia de material hacia el frente
+    let px, pz;
+    if (r > 0 && Math.abs(sig) <= L / 2) { px = r * Math.sin(sig / r); pz = r * (1 - Math.cos(sig / r)); }
+    else {
+      const dir = sig >= 0 ? 1 : -1, c = Math.cos(dir * a), sn = Math.sin(dir * a);
+      const dx = qx - (dir * L) / 2;
+      px = dir * r * Math.sin(a) + dx * c - qz * sn;
+      pz = r * (1 - Math.cos(a)) + dx * sn + qz * c;
+    }
+    out.push([px, y0 + pz]);
   }
   return out;
+}
+/**
+ * Abertura V para el predoblez: la automática, reducida si el ala del lado del tope (gauge, del borde al eje del punzón)
+ * no apoya bien en el hombro (mínimo ≈ 0.7·V), sin bajar de 5·T. En dobleces poco profundos la nariz de radio no
+ * llega a los hombros, así que no obliga a una V mayor.
+ */
+function prebendV(T, factor, gauge) {
+  const v = chooseV(T, factor);
+  if (gauge >= 0.7 * v) return v;
+  return [...STD_V].reverse().find((x) => x <= gauge / 0.7 && x >= 5 * T) || v;
 }
 
 // ---------- contacto ala predoblada ↔ punzón de la U ----------
@@ -360,22 +403,22 @@ function punchHits(o, pts, i0, d) {
   return false;
 }
 /** Mayor giro del ala (≤ phi0) que no choca con el punzón en la posición d. */
-function maxFlange(tl, T, W, d, sb, phi0, o) {
+function maxFlange(tl, T, W, d, sb, phi0, arc, o) {
   const base = sectionU(tl, T, W, d).pts;
   const i0 = Math.ceil(sb / (W / 2 / NHALF) - 1e-9);
-  const hit = (phi) => punchHits(o, applyFlange(base, sb, phi), i0, d);
+  const hit = (phi) => punchHits(o, applyFlange(base, sb, phi, arc), i0, d);
   if (!hit(phi0)) return phi0;
   let lo = 0, hi = phi0;
   for (let k = 0; k < 18; k++) { const m = (lo + hi) / 2; if (hit(m)) hi = m; else lo = m; }
   return lo;
 }
 /** Tabla carrera → ángulo del ala durante la U. Planchado irreversible: el ángulo sólo puede bajar. */
-function flangeTable(tl, T, W, sb, phi0, dTop, o) {
+function flangeTable(tl, T, W, sb, phi0, arc, dTop, o) {
   const N = 40, d = [], phi = [];
   for (let j = 0; j <= N; j++) {
     const dj = dTop * (1 - j / N);
     d.push(dj);
-    phi.push(Math.min(j ? phi[j - 1] : phi0, maxFlange(tl, T, W, dj, sb, phi0, o)));
+    phi.push(Math.min(j ? phi[j - 1] : phi0, maxFlange(tl, T, W, dj, sb, phi0, arc, o)));
   }
   return { d, phi };
 }
@@ -389,7 +432,7 @@ function phiAt(f, d) {
 /** Sección completa de la U en la posición d con las alas predobladas (flange = {L, R} del plan). */
 export function sectionUFull(tl, T, W, d, flange) {
   const base = sectionU(tl, T, W, d).pts;
-  const side = (f) => (f ? applyFlange(base, f.sb, phiAt(f, d)) : base);
+  const side = (f) => (f ? applyFlange(base, f.sb, phiAt(f, d), f.arc) : base);
   return fullFrom(side(flange?.L), side(flange?.R), tl.lower.cx);
 }
 
@@ -420,25 +463,34 @@ export function planToolProcess(ops, blank, mat, cfg) {
     const st = { k, name: op.name, type: typeOf(op), tooling: tl, notes: [] };
     if (tl && tl.toolLength < L) st.notes.push(`Herramental de ${tl.toolLength.toFixed(0)} mm más corto que la lámina (${L} mm).`);
     if (st.type === 'P') {
-      const side = op.side === 'R' ? 'R' : 'L', dist = +op.dist, ang = +op.angle;
-      const V = chooseV(T, cfg.vFactor);
-      const cmd = ang + (mat.springback ?? 1);
-      const depth = (V / 2) * Math.tan(rad(cmd / 2));
+      const side = op.side === 'R' ? 'R' : 'L', dist = +op.dist, ang = +op.angle, Rp = Math.max(0, +op.radius || 0);
+      // recuperación elástica: Gardiner con el radio de doblez (mínimo la regla práctica del material, proporcional al ángulo)
+      const geomFor = (V) => {
+        const natR = 0.156 * V, rIn = Math.max(Rp, natR), rm = rIn + T / 2;
+        const cmd = ang + Math.max(ang * (gardiner(rm, T, Sy, E) / rm - 1), ((mat.springback ?? 1) * ang) / 90);
+        const arc = rm * rad(cmd); // zona curva (fibra media): fija al soltar, el radio abre
+        return { V, natR, rIn, rm, cmd, arc, gauge: dist - arc / 2 }; // gauge: del borde al eje del punzón (tope)
+      };
+      let gv = geomFor(chooseV(T, cfg.vFactor));
+      gv = geomFor(prebendV(T, cfg.vFactor, gv.gauge));
+      const { V, natR, rIn, rm, cmd, arc, gauge } = gv;
+      const depth = bendDepth(V, T, rm, rad(cmd) / 2);
       st.side = side;
-      st.geom = { side, dist, angle: ang, cmd, V, depth, natR: 0.156 * V, punchAngle: cfg.punchAngle };
+      st.geom = { side, dist, angle: ang, cmd, V, depth, natR, radius: rIn, punchR: Rp, rFinal: arc / rad(ang) - T / 2, arc, gauge, punchAngle: cfg.punchAngle };
       st.form = { stroke: depth + 2, open: depth + 2 + cfg.approachMm };
       st.force = tonnage(mat.Rm, T, V, L);
       st.flBefore = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
+      if (Rp > 0 && Rp < natR) st.notes.push(`Radio de punzón R${Rp} menor que el natural de V${V} (≈R${natR.toFixed(1)}): el radio lo define la matriz.`);
       if (prev) st.notes.push('El predoblez se modela sobre lámina plana (antes de la U); aquí no cambia la forma.');
-      else if (!(dist > 0 && dist < W / 2)) st.notes.push(`El ala de ${dist} mm debe ser menor que la mitad del ancho (${W / 2} mm).`);
+      else if (!(dist > arc && dist < W / 2)) st.notes.push(`La zona de ${dist} mm debe ser mayor que el arco (${arc.toFixed(1)} mm) y menor que la mitad del ancho (${W / 2} mm).`);
       else {
-        if (dist < 0.7 * V) st.notes.push(`Ala de ${dist} mm corta para V${V} (mínimo ≈ ${(0.7 * V).toFixed(0)} mm).`);
+        if (gauge < 0.7 * V) st.notes.push(`Ala de ${gauge.toFixed(0)} mm corta para V${V} (mínimo ≈ ${(0.7 * V).toFixed(0)} mm).`);
         const f = fl[side];
-        fl[side] = f && Math.abs(f.dist - dist) < 0.5 ? { dist, phi: f.phi + ang } : { dist, phi: ang };
-        if (f && Math.abs(f.dist - dist) >= 0.5) st.notes.push(`Ya había un predoblez del lado ${SIDE[side]} a ${f.dist} mm; se reemplaza.`);
+        fl[side] = f && Math.abs(f.dist - dist) < 0.5 ? { dist, phi: f.phi + ang, arc: f.arc + arc } : { dist, phi: ang, arc };
+        if (f && Math.abs(f.dist - dist) >= 0.5) st.notes.push(`Ya había un predoblez del lado ${SIDE[side]} en ${f.dist} mm; se reemplaza.`);
       }
       st.flAfter = { L: fl.L && { ...fl.L }, R: fl.R && { ...fl.R } };
-      st.final = prebendSection(W, T, st.flBefore, side, dist, rad(ang), V);
+      st.final = prebendSection(W, T, st.flBefore, side, gauge, rad(ang), V, arc);
     } else if (st.type === 'U') {
       if (prev) st.notes.push('La operación U espera lámina plana; se ignora la forma previa.');
       const P = tl.upper, D = tl.lower;
@@ -459,13 +511,13 @@ export function planToolProcess(ops, blank, mat, cfg) {
       for (const side of ['L', 'R']) {
         const f = fl[side];
         if (!f) continue;
-        const sb = W / 2 - f.dist, phi0 = rad(f.phi), key = `${f.dist}:${f.phi}`;
-        const table = cache[key] || (cache[key] = flangeTable(tl, T, W, sb, phi0, dContact + 1, outline));
-        flange[side] = { side, dist: f.dist, sb, phi0, table, phiEnd: table.phi[table.phi.length - 1] };
+        const sb = W / 2 - f.dist, phi0 = rad(f.phi), arc = f.arc || 0, key = `${f.dist}:${f.phi}:${arc}`;
+        const table = cache[key] || (cache[key] = flangeTable(tl, T, W, sb, phi0, arc, dContact + 1, outline));
+        flange[side] = { side, dist: f.dist, sb, phi0, arc, table, phiEnd: table.phi[table.phi.length - 1] };
       }
       st.flange = flange;
       const halves = {};
-      for (const side of ['L', 'R']) { const f = flange[side]; halves[side] = f ? applyFlange(final.pts, f.sb, f.phiEnd) : final.pts; }
+      for (const side of ['L', 'R']) { const f = flange[side]; halves[side] = f ? applyFlange(final.pts, f.sb, f.phiEnd, f.arc) : final.pts; }
       st.final = fullFrom(halves.L, halves.R, D.cx);
       prev = { L: curvatureOf(halves.L), R: curvatureOf(halves.R) };
       // diagnóstico del planchado, agrupando lados iguales
@@ -479,20 +531,20 @@ export function planToolProcess(ops, blank, mat, cfg) {
         f.kept = f.phiEnd > f.phi0 - rad(0.3);
         for (const f2 of g) f2.kept = f.kept;
         if (f.kept) { st.notes.push(`Predoblez ${who}: se conserva ${deg(f.phi0).toFixed(1)}°.`); continue; }
-        const K = applyFlange(final.pts, f.sb, 0)[Math.round(f.sb / (W / 2 / NHALF))];
+        const K = final.pts[Math.round(f.sb / (W / 2 / NHALF))];
         const inDie = K[1] < D.top;
-        // ala máxima que conservaría el predoblez completo con este punzón
-        let lo = 0, hi = f.dist;
+        // zona máxima (desde el borde) que conservaría el predoblez completo con este punzón
+        let lo = f.arc, hi = f.dist;
         for (let it = 0; it < 14; it++) {
           const m = (lo + hi) / 2, sbm = W / 2 - m;
-          const t2 = flangeTable(tl, T, W, sbm, f.phi0, dContact + 1, outline);
+          const t2 = flangeTable(tl, T, W, sbm, f.phi0, f.arc, dContact + 1, outline);
           if (t2.phi[t2.phi.length - 1] > f.phi0 - rad(0.3)) lo = m; else hi = m;
         }
         for (const f2 of g) f2.maxDist = lo;
         st.notes.push(`Planchado del predoblez (${who}): ${deg(f.phi0).toFixed(1)}° → ≈${deg(f.phiEnd).toFixed(1)}°.`);
         warnings.push(`${st.name}: el punzón plancha el predoblez ${g.length > 1 ? 'de' : 'del'} ${who} de ${deg(f.phi0).toFixed(0)}° a ≈${deg(f.phiEnd).toFixed(1)}°`
-          + ` — el ala de ${f.dist} mm queda contra el cuerpo recto del punzón${inDie ? ' y la línea de doblez termina dentro del dado' : ''}.`
-          + ` Con este punzón sólo se conserva completo en alas ≤ ${lo.toFixed(0)} mm; para ${f.dist} mm el punzón necesita alivio en esa zona.`);
+          + ` — la zona predoblada (${f.dist} mm desde el borde) queda contra el cuerpo recto del punzón${inDie ? ' y su inicio termina dentro del dado' : ''}.`
+          + ` Con este punzón sólo se conserva completo si la zona es ≤ ${lo.toFixed(0)} mm desde el borde; para ${f.dist} mm el punzón necesita alivio en esa zona.`);
       }
     } else if (st.type === 'O') {
       if (!prev) { st.notes.push('La operación O requiere una U previa; se parte de una U ideal.'); const c = curvatureOf(sectionU(fakeU(tl, T), T, W, 0).pts); prev = { L: c, R: c }; }

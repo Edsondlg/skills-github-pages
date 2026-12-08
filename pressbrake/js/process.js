@@ -12,7 +12,7 @@ export const MATERIALS = {
   al6061: { name: 'Aluminio 6061-T6', Rm: 310, rho: 2.7, price: 6.4, springback: 4.0 },
 };
 
-const STD_V = [6, 8, 10, 12, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200];
+export const STD_V = [6, 8, 10, 12, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200];
 
 export const DEFAULTS = {
   material: 'acero-cr',

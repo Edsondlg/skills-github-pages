@@ -1,7 +1,7 @@
 // Vista 3D del proceso con herramental propio: monta las herramientas del STEP en la prensa,
 // anima la lámina (sección 2D extruida a lo largo) y arma la línea de tiempo por operación.
 import * as THREE from 'three';
-import { NHALF, sectionU, sectionUFull, sectionOFull, prebendSection, flangedFlat, planToolProcess } from './toolform.js';
+import { NHALF, sectionU, sectionUFull, sectionOFull, prebendSection, flangedFlat, bendDepth, planToolProcess } from './toolform.js';
 
 export const TP_PH = {
   load: 'Carga', coreIn: 'Entra mandril', approach: 'Aproximación', form: 'Formado', dwell: 'Descompresión',
@@ -41,7 +41,7 @@ export class ToolProcess {
   setup(ops, blank, machine) {
     this.detach();
     this.disposeTools();
-    this.stdV = null;
+    this.stdV = null; this.stdR = 0;
     this.ops = ops.map((o) => ({ ...o, view: o.kind === 'prebend' ? this.stdView() : this.buildToolView(o.tooling, machine.cfg.dieHeight, !!o.coreSplit) }));
     this.blank = { ...blank };
     this.buildSheet();
@@ -140,7 +140,7 @@ export class ToolProcess {
   attach(machine) {
     this.machine = machine;
     machine.toolGroup.visible = machine.dieGroup.visible = false;
-    if (this.stdV) machine.setTools(this.stdV, this.blank.L);
+    if (this.stdV) machine.setTools(this.stdV, this.blank.L, this.stdR);
     for (const o of this.ops) { machine.group.add(o.view.lower, o.view.core); machine.ram.add(o.view.upper); }
     if (this.sheet) { this.scene.add(this.sheet); this.sheet.visible = true; }
   }
@@ -233,20 +233,26 @@ export class ToolProcess {
   replan(mat, cfg) {
     const { W, T } = this.blank;
     this.plan = planToolProcess(this.ops, this.blank, mat, cfg);
-    this.stdV = null;
+    this.stdV = null; this.stdR = 0;
     this.plan.steps.forEach((st, k) => {
       const o = this.ops[k], tl = o.tooling;
       const pre = { st };
       if (st.type === 'P') {
-        const g = st.geom, V = g.V;
-        this.stdV = V;
+        const g = st.geom, V = g.V, rm = g.radius + T / 2;
+        if (!this.stdV) { this.stdV = V; this.stdR = g.punchR; }
         o.view.ramClosed = T - g.depth; // punta del punzón en el fondo de la carrera
         pre.open = st.form.open; pre.stroke = st.form.stroke; pre.depth = g.depth;
         pre.cmd = (g.cmd * Math.PI) / 180; pre.ang = (g.angle * Math.PI) / 180;
-        pre.at = (beta) => prebendSection(W, T, st.flBefore, g.side, g.dist, beta, V);
-        pre.betaOf = (d) => (d >= g.depth ? 0 : 2 * Math.atan((g.depth - d) / (V / 2)));
-        pre.first = pre.at(0); pre.last = pre.at(pre.ang);
-        pre.rest = prebendSection(W, T, st.flAfter, g.side, g.dist, 0, V); // apoyada plana tras soltarla
+        // al bajar, la lámina envuelve el radio del punzón (arco = rm·beta); al soltar, el arco queda y el radio abre
+        pre.at = (beta, arc) => prebendSection(W, T, st.flBefore, g.side, g.gauge, beta, V, arc ?? rm * beta);
+        pre.betaOf = (d) => {
+          if (d >= g.depth) return 0;
+          let lo = 0, hi = pre.cmd;
+          for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (bendDepth(V, T, rm, m) < g.depth - d) lo = m; else hi = m; }
+          return 2 * lo;
+        };
+        pre.first = pre.at(0); pre.last = pre.at(pre.ang, g.arc);
+        pre.rest = prebendSection(W, T, st.flAfter, g.side, g.gauge, 0, V, 0); // apoyada plana tras soltarla
       } else if (st.type === 'U') {
         pre.dC = st.form.stroke; pre.open = st.form.open;
         pre.at = (d) => sectionUFull(tl, T, W, d, st.flange);
@@ -270,7 +276,7 @@ export class ToolProcess {
       }
       o.pre = pre;
     });
-    if (this.machine && this.stdV) this.machine.setTools(this.stdV, this.blank.L);
+    if (this.machine && this.stdV) this.machine.setTools(this.stdV, this.blank.L, this.stdR);
     this.buildTimeline();
     return this.plan;
   }
@@ -343,7 +349,7 @@ export class ToolProcess {
       if (isP) { beta = pre.cmd; sec = pre.at(beta); } else sec = st.type === 'O' ? pre.at(1) : pre.last;
     } else if (ph.k === 'ret') {
       d = pre.open * ease(u);
-      if (isP) { beta = pre.cmd - (pre.cmd - pre.ang) * clamp01(u * 4); sec = pre.at(beta); } // recuperación elástica al soltar
+      if (isP) { beta = pre.cmd - (pre.cmd - pre.ang) * clamp01(u * 4); sec = pre.at(beta, st.geom.arc); } // recuperación elástica al soltar
       else sec = st.type === 'O' ? pre.at(1, pre.Rm + (pre.Rf - pre.Rm) * clamp01(u * 3)) : pre.last;
     } else if (ph.k === 'coreIn') {
       sec = pre.first;
@@ -362,7 +368,7 @@ export class ToolProcess {
     }
     mach.setTipY(view.ramClosed + d);
     // tope trasero: referencia el borde de la lámina en el predoblez y en la U; se retira en el cierre
-    if (isP) mach.setBackgauge(-st.geom.dist - 6, 320, T / 2 - 5);
+    if (isP) mach.setBackgauge(-st.geom.gauge - 6, 320, T / 2 - 5);
     else mach.setBackgauge(st.type === 'U' ? -this.blank.W / 2 - 6 : -420, 320, (o.tooling?.lower?.top ?? 0) + view.D + T / 2 - 5);
     this.setSection(sec, view);
     this.sheet.position.copy(offset);
@@ -391,7 +397,7 @@ export class ToolProcess {
     else if (st.type === 'P') {
       // lámina plana con el ala de este lado creciendo hasta su ángulo (marco natural, sin girarla)
       const fl = { ...st.flBefore }, a = st.flAfter[st.side], b = st.flBefore[st.side];
-      if (a) fl[st.side] = { dist: a.dist, phi: (b && Math.abs(b.dist - a.dist) < 0.5 ? b.phi : 0) * (1 - lp) + a.phi * lp };
+      if (a) fl[st.side] = { dist: a.dist, arc: a.arc, phi: (b && Math.abs(b.dist - a.dist) < 0.5 ? b.phi : 0) * (1 - lp) + a.phi * lp };
       sec = flangedFlat(this.blank.W, fl);
     } else sec = pre.first;
     if (seg === 0 && lp === 0 && st.type === 'U') sec = pre.first;

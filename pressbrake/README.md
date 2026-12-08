@@ -18,8 +18,11 @@ Ejemplos directos: `?sample=bracket`, `?sample=canal`, `?sample=tray`.
 ## Herramental propio (predoblez → U forming → O forming)
 Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en lugar de punzón/matriz V estándar.
 1. Captura ancho, largo y espesor de la lámina (blank).
-2. **+ Predoblez** (opcional): predoblez de un ala en la plegadora con el punzón y la matriz V estándar (V automática):
-   lado, largo del ala desde el borde y ángulo. Para ambos lados se agregan dos operaciones; entre ellas el operador gira
+2. **+ Predoblez** (opcional): predoblez del borde en la plegadora con punzón estándar y matriz V:
+   lado, **zona** (los primeros N mm desde el borde: arco + ala recta), ángulo y **radio del punzón** (0 = punzón
+   agudo, radio natural ≈ 0.156·V; p. ej. R15 para un predoblez de radio grande). La V se elige para que el ala quede
+   apoyada en el hombro de la matriz (tope ≥ 0.7·V); el comando compensa la recuperación elástica (Gardiner) y el
+   radio interior abre tras la recuperación. Para ambos lados se agregan dos operaciones; entre ellas el operador gira
    la lámina 180° (una sola preparación para las dos).
 3. Carga un STEP de herramientas por operación, en orden (p. ej. U forming, luego O forming). Convención de AutoForm:
    herramientas en posición cerrada, Z = dirección de la prensa, el eje más largo = largo de la pieza.
@@ -30,15 +33,15 @@ Botón **Herramental U/O**: simula un proceso de formado con tus herramientas en
    recuperación elástica; U con envolvente sobre el punzón; cierre O progresivo con el mandril entrando y saliendo
    axialmente; recuperación elástica al abrir).
 
-Resultados: carrera y fuerza por operación, ángulo del predoblez antes y después de la U (si el ala choca con el cuerpo
-del punzón al envolver, se plancha y se reporta el largo máximo de ala que lo conservaría), diámetro exterior/interior,
+Resultados: carrera y fuerza por operación, ángulo del predoblez antes y después de la U (si la zona predoblada choca con el cuerpo
+del punzón al envolver, se plancha y se reporta la zona máxima desde el borde que lo conservaría), diámetro exterior/interior,
 costura cerrada y tras recuperación elástica, holgura del mandril (final y al entrar en la U), ciclo, piezas/hora y
 costo por pieza. La sección se calcula en deformación plana (2D) y se extruye a lo largo.
 Si existe `samples/tools/manifest.json` (no se versiona: herramental de clientes) se ofrece como ejemplo y puede abrirse al inicio:
 ```json
 { "autostart": true, "blank": { "W": 245, "L": 1215, "T": 3.5 },
-  "ops": [ { "name": "Predoblez izq.", "kind": "prebend", "side": "L", "dist": 60, "angle": 20 },
-           { "name": "Predoblez der.", "kind": "prebend", "side": "R", "dist": 60, "angle": 20 },
+  "ops": [ { "name": "Predoblez izq.", "kind": "prebend", "side": "L", "dist": 25, "angle": 20, "radius": 15 },
+           { "name": "Predoblez der.", "kind": "prebend", "side": "R", "dist": 25, "angle": 20, "radius": 15 },
            { "name": "U forming", "file": "samples/tools/U.stp" },
            { "name": "O forming", "file": "samples/tools/O.stp", "coreSplit": true } ] }
 ```
