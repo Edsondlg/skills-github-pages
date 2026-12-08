@@ -8,6 +8,8 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { analyzeSheetMetal, deformPositions } from './sheetmetal.js';
 import { planProcess, placement, MATERIALS, DEFAULTS } from './process.js';
 import { PressBrake, concreteTextures, brushedTextures } from './machine.js';
+import { analyzeTooling } from './toolform.js';
+import { ToolProcess, TP_PH, TP_PHC } from './toolsim.js';
 
 const OCCT_VER = '0.0.23';
 const OCCT_BASE = `https://cdn.jsdelivr.net/npm/occt-import-js@${OCCT_VER}/dist/`;
@@ -20,6 +22,13 @@ const state = {
   mesh: null, model: null, plan: null, name: '',
   timeline: null, t: 0, playing: false, speed: 1,
   mode: 'machine', fold: 1, highlight: true,
+  // 'part' = pieza STEP doblada en plegadora · 'tools' = proceso con herramental propio
+  kind: 'part', tplan: null,
+  tools: {
+    blank: { W: 245, L: 1215, T: 3.5 },
+    ops: [{ name: 'U forming', file: null, tooling: null }, { name: 'O forming', file: null, tooling: null }],
+  },
+  toolsDemo: null,
 };
 
 // ---------------- escena ----------------
@@ -143,7 +152,8 @@ const sheetMat = new THREE.MeshPhysicalMaterial({
   clearcoat: 0.15, clearcoatRoughness: 0.4, side: THREE.DoubleSide, envMapIntensity: 1.2,
 });
 let partMesh = null;
-let edgeLines = null;
+const tp = new ToolProcess(scene, sheetMat, brushed.rough);
+const active = () => (state.kind === 'tools' ? !!state.tplan : !!state.model);
 
 // ---------------- carga STEP ----------------
 let occtPromise = null;
@@ -203,6 +213,7 @@ async function loadStepBuffer(buf, name) {
 }
 
 function analyze() {
+  exitTools();
   state.model = analyzeSheetMetal(state.mesh, { kFactor: state.kFactor });
   buildPartMesh();
   replan();
@@ -262,6 +273,7 @@ function setShape(s) {
 
 // ---------------- plan y línea de tiempo ----------------
 function replan() {
+  if (state.kind === 'tools') return replanTools();
   if (!state.model) return;
   state.plan = planProcess(state.model, state.cfg);
   buildTimeline();
@@ -281,11 +293,11 @@ function buildTimeline() {
   plan.steps.forEach((st, i) => {
     for (const k of ['handle', 'approach', 'bend', 'dwell', 'ret']) {
       const d = st.t[k];
-      phases.push({ k, i, t0: t, t1: t + d });
+      phases.push({ k, i, t0: t, t1: t + d, start: k === 'handle' });
       t += d;
     }
   });
-  phases.push({ k: 'unload', i: plan.steps.length, t0: t, t1: t + plan.cfg.unload });
+  phases.push({ k: 'unload', i: plan.steps.length, t0: t, t1: t + plan.cfg.unload, start: true });
   t += plan.cfg.unload;
   // poses precomputadas
   const m = state.model, n = m.bends.length;
@@ -368,6 +380,7 @@ function finishedPose(last) {
 
 // ---------------- simulación por tiempo ----------------
 function simulate(t) {
+  if (state.kind === 'tools') return simulateTools(t);
   const tl = state.timeline, plan = state.plan, m = state.model;
   if (!tl) return;
   const ph = tl.phases.find((p) => t >= p.t0 && t < p.t1) || tl.phases[tl.phases.length - 1];
@@ -473,8 +486,18 @@ function setMode(mode) {
   machine.group.visible = !part;
   feedTable.visible = !part;
   inspect.visible = part;
-  $('partbar').hidden = !part || !state.model;
-  $('hud').hidden = part || !state.model;
+  $('partbar').hidden = !part || !active();
+  $('hud').hidden = part || !active();
+  $('hlWrap').hidden = state.kind === 'tools';
+  if (state.kind === 'tools') {
+    tp.setVisible(active());
+    if (part && active()) {
+      tp.partView(state.fold, machine.floorY);
+      controls.target.set(150, machine.floorY + 800, 900);
+      camera.position.set(1250, machine.floorY + 1200, 2100);
+    } else if (active()) setCamera('iso');
+    return;
+  }
   if (state.model) { paintBendZones(); lastS = null; }
   if (part && state.model) {
     partView();
@@ -493,6 +516,13 @@ function setCamera(v) {
     close: [[r * 1.1 + 120, r * 0.7 + 160, r * 1.6 + 260], [0, 0, 0]],
     wide: [[2600, 1300, 4200], [0, 300, 0]],
   };
+  if (state.kind === 'tools') {
+    const L = state.tools.blank.L;
+    Object.assign(views, {
+      iso: [[1000, 480, 1550], [150, 10, 0]], front: [[0, 260, 2400], [0, 40, 0]],
+      side: [[L / 2 + 750, 110, 120], [0, 30, 0]], close: [[L / 2 + 300, 190, 380], [L / 2 - 90, 25, 0]],
+    });
+  }
   if (state.mode === 'part') return;
   const [p, t] = views[v];
   camera.position.set(...p); controls.target.set(...t);
@@ -504,7 +534,9 @@ const fmtMoney = (x) => `${state.cfg.currency === 'EUR' ? '€' : '$'}${x.toFixe
 const fmtS = (x) => `${x.toFixed(1)} s`;
 
 function renderResults() {
+  if (state.kind === 'tools') return renderToolResults();
   const { model: m, plan: p } = state;
+  setPartLabels();
   $('resEmpty').hidden = true; $('res').hidden = false;
   $('partName').textContent = state.name;
   $('kCost').textContent = fmtMoney(p.cost.price);
@@ -558,6 +590,263 @@ function renderResults() {
   document.querySelectorAll('[data-cur]').forEach((el) => (el.textContent = `${state.cfg.currency}${el.textContent.replace(/^[A-Z]{3}/, '')}`));
 }
 
+// ---------------- proceso con herramental propio ----------------
+const ROLE = { lower: 'dado inf.', upper: 'superior', core: 'mandril' };
+const TYPE_NAME = { U: 'formado U', O: 'cierre O', desconocido: 'no reconocido' };
+
+async function readToolStep(buf) {
+  const occt = await loadOcct();
+  const res = occt.ReadStepFile(new Uint8Array(buf), { linearDeflectionType: 'bounding_box_ratio', linearDeflection: 0.0004, angularDeflection: 0.15 });
+  if (!res.success || !res.meshes.length) throw new Error('el archivo no contiene sólidos legibles');
+  return res.meshes.map((m) => ({ name: m.name, positions: new Float32Array(m.attributes.position.array), index: new Uint32Array(m.index.array) }));
+}
+
+function toolInfo(op) {
+  if (op.error) return `<span class="bad">⚠ ${op.error}</span>`;
+  if (!op.tooling) return 'Sin archivo: carga el STEP de herramientas de esta operación.';
+  const t = op.tooling;
+  let dims = '';
+  if (t.type === 'U') dims = `punzón R${t.upper.R.toFixed(2)} · dado R${t.lower.R.toFixed(2)}`;
+  else if (t.type === 'O') dims = `cavidad sup. R${t.upper.R.toFixed(2)} · inf. R${t.lower.R.toFixed(2)}${t.core ? ` · mandril Ø${(2 * t.core.r).toFixed(1)}` : ''}`;
+  const parts = t.groups.map((g) => `${ROLE[g.role]} ×${g.parts.length}`).join(' · ');
+  return `<b>${op.file}</b> · tipo <b>${TYPE_NAME[t.type] || t.type}</b> · ${dims}<br>${parts} · largo de herramental ${t.toolLength.toFixed(0)} mm`;
+}
+
+function renderToolPanel() {
+  const T = state.tools;
+  $('tp-W').value = T.blank.W; $('tp-L').value = T.blank.L; $('tp-T').value = T.blank.T;
+  const box = $('tpOps');
+  box.innerHTML = '';
+  T.ops.forEach((op, i) => {
+    const row = document.createElement('div');
+    row.className = 'tp-op';
+    row.innerHTML = `<span class="tp-n">Op ${i + 1}</span><input class="tp-name" type="text" aria-label="Nombre de la operación"><label class="btn">Cargar STEP…<input type="file" accept=".step,.stp,.STEP,.STP" hidden></label><button class="btn icon" title="Quitar operación">✕</button><div class="tp-info"></div>`;
+    const name = row.querySelector('.tp-name');
+    name.value = op.name;
+    name.addEventListener('change', () => { op.name = name.value.trim() || `Op ${i + 1}`; });
+    row.querySelector('input[type=file]').addEventListener('change', async (e) => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (f) await loadToolOp(i, await f.arrayBuffer(), f.name);
+    });
+    row.querySelector('button').addEventListener('click', () => { T.ops.splice(i, 1); renderToolPanel(); });
+    row.querySelector('.tp-info').innerHTML = toolInfo(op);
+    box.appendChild(row);
+  });
+  $('tpRun').disabled = !T.ops.length || T.ops.some((o) => !o.tooling);
+}
+
+async function loadToolOp(i, buf, fileName) {
+  const op = state.tools.ops[i];
+  try {
+    showLoading(`Leyendo herramental · ${op.name}…`);
+    const meshes = await readToolStep(buf);
+    showLoading('Detectando dado, punzón y mandril…');
+    await new Promise((r) => setTimeout(r, 20));
+    op.tooling = analyzeTooling(meshes);
+    op.file = fileName; op.error = null;
+    if (op.tooling.type === 'desconocido') op.error = 'no se reconoció el tipo de operación (se esperan herramientas de U o de cierre O).';
+  } catch (e) {
+    console.error(e);
+    op.tooling = null; op.error = 'no se pudo leer el STEP: ' + e.message;
+  } finally {
+    showLoading(null);
+    renderToolPanel();
+  }
+}
+
+async function loadToolsDemo() {
+  const man = state.toolsDemo;
+  if (!man) return;
+  state.tools.blank = { ...state.tools.blank, ...(man.blank || {}) };
+  state.tools.ops = man.ops.map((o) => ({ name: o.name, file: null, tooling: null }));
+  try {
+    for (const [i, o] of man.ops.entries()) {
+      showLoading(`Descargando herramental · ${o.name}…`);
+      const r = await fetch(o.file);
+      if (!r.ok) throw new Error(`${o.file}: ${r.status}`);
+      await loadToolOp(i, await r.arrayBuffer(), o.file.split('/').pop());
+    }
+  } catch (e) { showLoading(null); showError('No se pudo cargar el herramental de ejemplo: ' + e.message); }
+  renderToolPanel();
+  if (state.tools.ops.every((o) => o.tooling && !o.error)) startTools();
+  else $('toolPanel').hidden = false;
+}
+
+function readBlankInputs() {
+  const b = state.tools.blank;
+  for (const k of ['W', 'L', 'T']) { const v = +$('tp-' + k).value; if (v > 0) b[k] = v; }
+}
+
+function startTools() {
+  readBlankInputs();
+  const T = state.tools, ops = T.ops.filter((o) => o.tooling);
+  if (!ops.length) return;
+  state.kind = 'tools';
+  if (partMesh) partMesh.visible = false;
+  feedTable.scale.set(2, 1, 1);
+  tp.setup(ops.map((o) => ({ name: o.name, tooling: o.tooling })), T.blank, machine);
+  state.name = `${ops.map((o) => o.name).join(' → ')} · lámina ${T.blank.W} × ${T.blank.L} × ${T.blank.T} mm`;
+  $('hudYl').textContent = 'Trabe sobre cierre';
+  replan();
+  $('toolPanel').hidden = true;
+  $('drop').classList.add('hidden');
+  ['btnPlay', 'btnPrev', 'btnNext', 'btnCsv'].forEach((id) => ($(id).disabled = false));
+  state.fold = 1; $('foldSlider').value = 1;
+  setMode('machine');
+  setCamera('iso');
+  state.t = 0; state.playing = true; updatePlayBtn();
+}
+
+function exitTools() {
+  if (state.kind !== 'tools') return;
+  tp.detach();
+  state.kind = 'part';
+  state.tplan = null;
+  feedTable.scale.set(1, 1, 1);
+  if (partMesh) partMesh.visible = true;
+  $('hudYl').textContent = 'Y'; $('hudAngl').textContent = 'Ángulo';
+  lastS = null;
+}
+
+function replanTools() {
+  const key = state.cfg.material;
+  state.tplan = tp.replan({ ...MATERIALS[key], key }, state.cfg);
+  state.timeline = tp.timeline;
+  const tl = $('timeline'), total = tp.timeline.total;
+  tl.querySelectorAll('.ph').forEach((e) => e.remove());
+  for (const ph of tp.timeline.phases) {
+    const d = document.createElement('div');
+    d.className = 'ph' + (ph.start ? ' step-start' : '');
+    d.style.width = ((ph.t1 - ph.t0) / total) * 100 + '%';
+    d.style.background = TP_PHC[ph.k];
+    d.title = `Op ${ph.i + 1} · ${state.tplan.steps[ph.i].name} · ${TP_PH[ph.k]} · ${(ph.t1 - ph.t0).toFixed(1)} s`;
+    if (ph.start) { const em = document.createElement('em'); em.textContent = `Op${ph.i + 1} ${state.tplan.steps[ph.i].type}`; d.appendChild(em); }
+    tl.appendChild(d);
+  }
+  state.t = Math.min(state.t, total);
+  renderToolResults();
+}
+
+function simulateTools(t) {
+  const info = tp.simulate(t);
+  if (!info) return;
+  const st = state.tplan.steps[info.op];
+  $('hudStep').textContent = info.hudStep;
+  $('hudY').textContent = `${info.d.toFixed(1)} mm`;
+  $('hudAngl').textContent = info.type === 'U' ? 'Envolvente' : 'Abertura entre puntas';
+  $('hudAng').textContent = info.type === 'U' ? `${info.wrapDeg.toFixed(1)}°` : `${info.gap.toFixed(1)} mm`;
+  $('hudF').textContent = `${info.force.toFixed(1)} t`;
+  $('hudT').textContent = `${t.toFixed(1)} s`;
+  highlightRow(info.op);
+  drawScreenThrottled({
+    status: info.status, program: state.tplan.steps.map((s) => s.type).join(' + '),
+    step: `Op ${info.op + 1} / ${info.nOps} ${st.type}`, angle: info.type === 'U' ? `${info.wrapDeg.toFixed(1)}° env.` : `${info.gap.toFixed(1)} mm`,
+    y: `${info.d.toFixed(2)} mm`, x: st.type === 'U' ? `${(state.tools.blank.W / 2).toFixed(1)} mm` : 'retirado',
+    tool: toolLabel(st), force: `${info.force.toFixed(1)} t`, section: info.section,
+  });
+}
+
+function toolLabel(st) {
+  const g = st.geom || {};
+  if (st.type === 'U') return `P R${g.punchR.toFixed(1)} / D R${g.dieR.toFixed(1)}`;
+  if (st.type === 'O') return `O R${g.upperR.toFixed(1)}${g.core ? ` · M Ø${(2 * g.core.r).toFixed(1)}` : ''}`;
+  return '—';
+}
+
+const setLabel = (id, txt) => { $(id).previousElementSibling.textContent = txt; };
+function setPartLabels() {
+  setLabel('kBends', 'Dobleces'); setLabel('kMass', 'Peso pieza');
+  $('hPart').textContent = 'Pieza y desarrollo'; $('hSeq').textContent = 'Secuencia de doblado';
+  $('fineNote').textContent = 'Estimaciones de ingeniería: tonelaje por fórmula de doblado al aire, radio/factor K por regla práctica, recuperación elástica por material. Valida contra tu máquina y herramental.';
+}
+
+function renderToolResults() {
+  const p = state.tplan, B = state.tools.blank, cfg = state.cfg, mat = MATERIALS[cfg.material];
+  $('resEmpty').hidden = true; $('res').hidden = false;
+  $('partName').textContent = state.name;
+  $('kCost').textContent = fmtMoney(p.cost.price);
+  $('kCostSub').textContent = `lote de ${cfg.batch} pzas · ${fmtMoney(p.cost.batchTotal)}`;
+  $('kCycle').textContent = fmtS(p.cycle);
+  $('kCycleSub').textContent = `neto ${fmtS(p.cycleRaw)} · OEE ${cfg.efficiency}%`;
+  $('kPph').textContent = p.piecesPerHour ? p.piecesPerHour.toFixed(0) : '—';
+  setLabel('kBends', 'Operaciones');
+  $('kBends').textContent = p.steps.length;
+  $('kBendsSub').textContent = p.steps.map((s) => s.type).join(' → ');
+  $('kTons').textContent = `${p.maxTons.toFixed(1)} t`;
+  $('kTonsSub').textContent = `${((p.maxTons / cfg.machineTons) * 100).toFixed(1)}% de ${cfg.machineTons} t`;
+  setLabel('kMass', 'Peso pieza');
+  $('kMass').textContent = `${p.massKg.toFixed(2)} kg`;
+  $('kMassSub').textContent = `lámina ${B.W} × ${B.L} × ${B.T} mm`;
+
+  const parts = [
+    ['Material', p.cost.material, '#8d99a8'], ['Corte del blank', p.cost.cut, '#2ea8ff'],
+    ['Formado', p.cost.bend, '#e0262f'], ['Preparación', p.cost.setup, '#f5b301'],
+  ];
+  const tot = p.cost.subtotal || 1;
+  $('costBar').innerHTML = parts.map(([, v, c]) => `<div style="width:${(v / tot) * 100}%;background:${c}"></div>`).join('');
+  $('costTable').innerHTML = parts.map(([k, v, c]) => `<tr><td><span class="dot" style="background:${c}"></span>${k}</td><td>${fmtMoney(v)}</td></tr>`).join('')
+    + (cfg.margin ? `<tr><td>Margen ${cfg.margin}%</td><td>${fmtMoney(p.cost.price - p.cost.subtotal)}</td></tr>` : '')
+    + `<tr><td><b>Total por pieza</b></td><td><b>${fmtMoney(p.cost.price)}</b></td></tr>`;
+
+  $('hPart').textContent = 'Lámina y producto';
+  const rows = [['Material', mat.name], ['Lámina (blank)', `${B.W} × ${B.L} × ${B.T} mm`], ['Perímetro de corte', `${((2 * (B.W + B.L)) / 1000).toFixed(2)} m`]];
+  for (const s of p.steps) {
+    const g = s.geom || {};
+    if (s.type === 'U') {
+      const tl = s.tooling, P = tl.upper;
+      const h = g.legTop - (P.cz - P.R - B.T);
+      const w = 2 * (g.legX - P.cx) + B.T;
+      rows.push([`${s.name} · punzón / dado`, `R${g.punchR.toFixed(2)} / R${g.dieR.toFixed(2)} · holgura ${g.clearance.toFixed(2)} mm`]);
+      rows.push([`${s.name} · U formada`, `envolvente ${g.wrap.toFixed(1)}° · alto ${h.toFixed(1)} · ancho ${w.toFixed(1)} mm`]);
+    } else if (s.type === 'O') {
+      rows.push([`${s.name} · tubo`, `Ø ext ${g.OD.toFixed(2)} / Ø int ${g.ID.toFixed(2)} mm`]);
+      rows.push(['Costura cerrada en herramienta', `${g.seam.toFixed(2)} mm`]);
+      rows.push(['Costura tras recuperación elástica', `≈ ${g.seamSpring.toFixed(1)} mm (R medio ${g.springR.toFixed(2)})`]);
+      if (g.core) rows.push(['Mandril', `Ø${(2 * g.core.r).toFixed(2)} · holgura ${g.coreClear.toFixed(2)} mm`]);
+    }
+  }
+  rows.push(['Largo de herramental', p.steps.map((s) => `${s.tooling.toolLength.toFixed(0)} mm`).join(' / ')]);
+  $('partTable').innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+
+  $('hSeq').textContent = 'Operaciones';
+  const seq = p.steps.map((s, i) => {
+    const main = `<tr data-step="${i}"><td>${i + 1}</td><td>${s.name}</td><td>${s.type}</td><td>${s.form.stroke.toFixed(1)}</td><td>${s.force.toFixed(1)}</td><td>${s.t.core ? 'sí' : '—'}</td><td>${s.t.total.toFixed(1)}</td></tr>`;
+    return main + (s.notes.length ? `<tr class="note"><td></td><td colspan="6">⚠ ${s.notes.join(' · ')}</td></tr>` : '');
+  }).join('');
+  $('seqTable').innerHTML = `<tr><th>#</th><th>Operación</th><th>Tipo</th><th>Carrera mm</th><th>Fuerza t</th><th>Mandril</th><th>s</th></tr>${seq}`;
+  lastRow = -2;
+
+  $('batchTable').innerHTML = [
+    ['Piezas', cfg.batch], ['Preparación', `${cfg.setupMin} min × ${p.steps.length} herramentales`],
+    ['Tiempo total de lote', `${p.cost.batchHours.toFixed(2)} h`], ['Costo total de lote', fmtMoney(p.cost.batchTotal)],
+  ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+  const w = [...p.warnings];
+  $('warnings').innerHTML = w.length ? `<div class="warn"><b>Observaciones</b><ul>${w.map((x) => `<li>${x}</li>`).join('')}</ul></div>` : '';
+  $('fineNote').textContent = 'Estimaciones de ingeniería: sección en deformación plana extruida a lo largo; fuerza de la U por doblado al aire con factor de envolvente, fuerza del cierre O por articulaciones plásticas (más compresión si la lámina excede la cavidad); recuperación elástica del anillo por Gardiner. Valida contra tu prensa y la simulación de AutoForm.';
+  document.querySelectorAll('[data-cur]').forEach((el) => (el.textContent = `${cfg.currency}${el.textContent.replace(/^[A-Z]{3}/, '')}`));
+}
+
+function toolCsvLines() {
+  const p = state.tplan, B = state.tools.blank;
+  const lines = [['op', 'nombre', 'tipo', 'carrera_mm', 'fuerza_t', 't_carga', 't_mandril', 't_aprox', 't_formado', 't_descomp', 't_retorno', 't_descarga', 't_total']];
+  p.steps.forEach((s, i) => lines.push([i + 1, s.name, s.type, s.form.stroke.toFixed(2), s.force.toFixed(2), ...['load', 'core', 'approach', 'form', 'dwell', 'ret', 'unload', 'total'].map((k) => s.t[k].toFixed(2))]));
+  lines.push([]);
+  lines.push(['lamina_mm', `${B.W}x${B.L}x${B.T}`]); lines.push(['material', state.cfg.material]); lines.push(['masa_kg', p.massKg.toFixed(3)]);
+  const o = p.steps.find((s) => s.type === 'O');
+  if (o) { lines.push(['diam_ext_mm', o.geom.OD.toFixed(2)]); lines.push(['diam_int_mm', o.geom.ID.toFixed(2)]); lines.push(['costura_mm', o.geom.seam.toFixed(2)]); lines.push(['costura_recuperacion_mm', o.geom.seamSpring.toFixed(2)]); }
+  lines.push(['ciclo_s', p.cycle.toFixed(2)]); lines.push(['piezas_hora', p.piecesPerHour.toFixed(1)]);
+  for (const [k, v] of Object.entries(p.cost)) lines.push([`costo_${k}`, v.toFixed(4)]);
+  lines.push(['moneda', state.cfg.currency]);
+  return lines;
+}
+
+$('btnTools').addEventListener('click', () => { renderToolPanel(); $('toolPanel').hidden = false; });
+$('tpClose').addEventListener('click', () => ($('toolPanel').hidden = true));
+$('tpAdd').addEventListener('click', () => { state.tools.ops.push({ name: `Op ${state.tools.ops.length + 1}`, file: null, tooling: null }); renderToolPanel(); });
+$('tpDemo').addEventListener('click', () => { $('toolPanel').hidden = true; loadToolsDemo(); });
+$('tpRun').addEventListener('click', startTools);
+['tp-W', 'tp-L', 'tp-T'].forEach((id) => $(id).addEventListener('change', readBlankInputs));
+
 // ---------------- parámetros ----------------
 const sel = $('p-material');
 for (const [k, v] of Object.entries(MATERIALS)) sel.add(new Option(v.name, k));
@@ -586,7 +875,8 @@ document.querySelectorAll('#params input, #params select').forEach((el) => el.ad
     scene.add(machine.group);
     machine.group.visible = state.mode === 'machine';
   }
-  if (state.model && k !== state.kFactor) { state.kFactor = k; const keep = state.mode; analyze(); setMode(keep); return; }
+  if (geomChanged && state.kind === 'tools') tp.attach(machine);
+  if (state.kind === 'part' && state.model && k !== state.kFactor) { state.kFactor = k; const keep = state.mode; analyze(); setMode(keep); return; }
   state.kFactor = k;
   replan();
 }));
@@ -610,23 +900,27 @@ $('sample').addEventListener('change', async (e) => {
 });
 const drop = $('drop');
 vp.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); drop.classList.remove('hidden'); });
-vp.addEventListener('dragleave', () => { drop.classList.remove('over'); if (state.model) drop.classList.add('hidden'); });
+vp.addEventListener('dragleave', () => { drop.classList.remove('over'); if (active()) drop.classList.add('hidden'); });
 vp.addEventListener('drop', async (e) => {
   e.preventDefault(); drop.classList.remove('over');
   const f = e.dataTransfer.files[0];
   if (f) loadStepBuffer(await f.arrayBuffer(), f.name);
-  else if (state.model) drop.classList.add('hidden');
+  else if (active()) drop.classList.add('hidden');
 });
 document.querySelectorAll('#modeSeg button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
 document.querySelectorAll('#camSeg button').forEach((b) => b.addEventListener('click', () => { if (state.mode !== 'machine') setMode('machine'); setCamera(b.dataset.cam); }));
-$('foldSlider').addEventListener('input', (e) => { state.fold = +e.target.value; if (state.mode === 'part') partView(); });
+$('foldSlider').addEventListener('input', (e) => {
+  state.fold = +e.target.value;
+  if (state.mode !== 'part') return;
+  if (state.kind === 'tools') tp.partView(state.fold, machine.floorY); else partView();
+});
 $('hl').addEventListener('change', (e) => { state.highlight = e.target.checked; paintBendZones(); });
 function updatePlayBtn() { $('btnPlay').textContent = state.playing ? '❚❚' : '▶'; }
 $('btnPlay').addEventListener('click', () => { state.playing = !state.playing; if (state.mode !== 'machine') setMode('machine'); updatePlayBtn(); });
 $('speed').addEventListener('change', (e) => (state.speed = +e.target.value));
 function jumpStep(dir) {
   const tl = state.timeline; if (!tl) return;
-  const starts = tl.phases.filter((p) => p.k === 'handle' || p.k === 'unload').map((p) => p.t0);
+  const starts = tl.phases.filter((p) => p.start).map((p) => p.t0);
   const cur = state.t;
   const target = dir > 0 ? starts.find((s) => s > cur + 0.01) ?? 0 : [...starts].reverse().find((s) => s < cur - 0.3) ?? 0;
   state.t = target;
@@ -651,13 +945,15 @@ addEventListener('keydown', (e) => {
 });
 $('btnCsv').addEventListener('click', () => {
   const { plan: p, model: m } = state;
-  const lines = [['paso', 'angulo_incluido', 'angulo_comando', 'radio_int', 'largo_mm', 'ala_min_mm', 'tonelaje_t', 'V', 'manipulacion', 't_manip', 't_aprox', 't_doblado', 't_descomp', 't_retorno', 't_total']];
-  p.steps.forEach((s) => lines.push([s.step, (180 - deg(s.bend.theta)).toFixed(2), s.tool.thetaCmd.toFixed(2), s.bend.rIn.toFixed(2), s.bend.length.toFixed(1), s.flangeMin.toFixed(1), s.tool.tons.toFixed(2), p.V, s.handling.kind, ...['handle', 'approach', 'bend', 'dwell', 'ret', 'total'].map((k) => s.t[k].toFixed(2))]));
-  lines.push([]);
-  lines.push(['pieza', state.name]); lines.push(['espesor_mm', m.T.toFixed(3)]); lines.push(['blank_mm', `${m.flatBBox.L.toFixed(1)}x${m.flatBBox.W.toFixed(1)}`]);
-  lines.push(['ciclo_s', p.cycle.toFixed(2)]); lines.push(['piezas_hora', p.piecesPerHour.toFixed(1)]);
-  for (const [k, v] of Object.entries(p.cost)) lines.push([`costo_${k}`, v.toFixed(4)]);
-  lines.push(['moneda', p.cfg.currency]);
+  const lines = state.kind === 'tools' ? toolCsvLines() : [['paso', 'angulo_incluido', 'angulo_comando', 'radio_int', 'largo_mm', 'ala_min_mm', 'tonelaje_t', 'V', 'manipulacion', 't_manip', 't_aprox', 't_doblado', 't_descomp', 't_retorno', 't_total']];
+  if (state.kind === 'part') p.steps.forEach((s) => lines.push([s.step, (180 - deg(s.bend.theta)).toFixed(2), s.tool.thetaCmd.toFixed(2), s.bend.rIn.toFixed(2), s.bend.length.toFixed(1), s.flangeMin.toFixed(1), s.tool.tons.toFixed(2), p.V, s.handling.kind, ...['handle', 'approach', 'bend', 'dwell', 'ret', 'total'].map((k) => s.t[k].toFixed(2))]));
+  if (state.kind === 'part') {
+    lines.push([]);
+    lines.push(['pieza', state.name]); lines.push(['espesor_mm', m.T.toFixed(3)]); lines.push(['blank_mm', `${m.flatBBox.L.toFixed(1)}x${m.flatBBox.W.toFixed(1)}`]);
+    lines.push(['ciclo_s', p.cycle.toFixed(2)]); lines.push(['piezas_hora', p.piecesPerHour.toFixed(1)]);
+    for (const [k, v] of Object.entries(p.cost)) lines.push([`costo_${k}`, v.toFixed(4)]);
+    lines.push(['moneda', p.cfg.currency]);
+  }
   const csv = lines.map((l) => l.join(',')).join('\n');
   const btn = $('btnCsv');
   const done = (msg) => { btn.textContent = msg; setTimeout(() => (btn.textContent = 'Copiar CSV'), 1800); };
@@ -671,7 +967,7 @@ $('csvClose').addEventListener('click', () => ($('csvbox').hidden = true));
 const clock = new THREE.Clock();
 function loop() {
   const dt = Math.min(clock.getDelta(), 0.1);
-  if (state.model && state.mode === 'machine') {
+  if (active() && state.mode === 'machine') {
     if (state.playing) {
       state.t += dt * state.speed;
       if (state.t >= state.timeline.total) state.t = 0;
@@ -688,9 +984,18 @@ machine.setBackgauge(-300, 200);
 machine.drawScreen({ status: 'LISTO' });
 loop();
 
-// pieza por parámetro de URL (?sample=bracket)
-// sin parámetro se abre con el soporte de ejemplo para mostrar la simulación completa
-const qs = new URLSearchParams(location.search).get('sample') || 'bracket';
-if (qs !== 'none') { $('sample').value = `samples/${qs}.step`; $('sample').dispatchEvent(new Event('change')); }
+// ---------------- arranque ----------------
+// ?sample=bracket|canal|tray|none · si existe samples/tools/manifest.json (herramental de ejemplo) se
+// ofrece en el panel de herramental y, con "autostart", se abre directamente ese proceso.
+(async () => {
+  let man = null;
+  try { const r = await fetch('samples/tools/manifest.json', { cache: 'no-store' }); if (r.ok) man = await r.json(); } catch { /* sin ejemplo */ }
+  if (man && Array.isArray(man.ops) && man.ops.length) { state.toolsDemo = man; $('tpDemo').hidden = false; }
+  const qs = new URLSearchParams(location.search).get('sample');
+  if (state.toolsDemo && state.toolsDemo.autostart && !qs) { loadToolsDemo(); return; }
+  const s = qs || 'bracket';
+  if (s !== 'none') { $('sample').value = `samples/${s}.step`; $('sample').dispatchEvent(new Event('change')); }
+})();
 window.__sim = state;
+window.__tp = tp;
 window.__dbg = { get part() { return partMesh; }, THREE, camera, controls };

@@ -24,6 +24,7 @@
   <div class="actions">
     <label class="btn primary" for="file">Cargar STEP</label>
     <input id="file" type="file" accept=".step,.stp,.STEP,.STP" hidden>
+    <button id="btnTools" class="btn" title="Simular un proceso con tus propias herramientas (STEP por operación)">Herramental U/O</button>
     <select id="sample" class="btn" title="Piezas de ejemplo">
       <option value="">Piezas de ejemplo…</option>
       <option value="samples/bracket.step">Soporte (3 dobleces, 2 sentidos)</option>
@@ -83,14 +84,14 @@
       <div class="drop" id="drop">
         <div>
           <h2>Arrastra tu archivo STEP aquí</h2>
-          <p>o usa <b>Cargar STEP</b> / una pieza de ejemplo. El archivo se procesa en tu navegador; no se sube a ningún servidor.</p>
+          <p>o usa <b>Cargar STEP</b> / una pieza de ejemplo. Para formar con tus propias herramientas (U, cierre O…) usa <b>Herramental U/O</b>. Los archivos se procesan en tu navegador; no se suben a ningún servidor.</p>
         </div>
       </div>
       <div class="hud" id="hud" hidden>
         <div class="hud-step" id="hudStep">—</div>
         <div class="hud-grid">
-          <div><span>Y</span><b id="hudY">—</b></div>
-          <div><span>Ángulo</span><b id="hudAng">—</b></div>
+          <div><span id="hudYl">Y</span><b id="hudY">—</b></div>
+          <div><span id="hudAngl">Ángulo</span><b id="hudAng">—</b></div>
           <div><span>Fuerza</span><b id="hudF">—</b></div>
           <div><span>Tiempo</span><b id="hudT">—</b></div>
         </div>
@@ -110,10 +111,26 @@
       </div>
       <div class="partbar" id="partbar" hidden>
         <label>Plano <input id="foldSlider" type="range" min="0" max="1" step="0.001" value="1"> Formado</label>
-        <label class="check"><input id="hl" type="checkbox" checked> Resaltar zonas de doblez</label>
+        <label class="check" id="hlWrap"><input id="hl" type="checkbox" checked> Resaltar zonas de doblez</label>
       </div>
       <div class="errbox" id="errbox" role="alert" hidden><span id="errMsg"></span><button id="errClose" class="btn">Cerrar</button></div>
       <div class="csvbox" id="csvbox" hidden><p>Copia este texto (Ctrl+C) y pégalo en Excel:</p><textarea id="csvText" readonly></textarea><button id="csvClose" class="btn">Cerrar</button></div>
+      <div class="toolpanel" id="toolPanel" hidden>
+        <div class="tp-head"><b>Proceso con herramental propio</b><button id="tpClose" class="btn icon" title="Cerrar">✕</button></div>
+        <p class="tp-sub">Carga un STEP de herramientas por operación, en posición cerrada y con Z como dirección de la prensa (como exporta AutoForm). Se detectan el dado inferior, el punzón o dado superior y el mandril.</p>
+        <div class="tp-blank">
+          <label>Ancho lámina <span><input id="tp-W" type="number" step="0.1" min="1"> mm</span></label>
+          <label>Largo lámina <span><input id="tp-L" type="number" step="1" min="1"> mm</span></label>
+          <label>Espesor <span><input id="tp-T" type="number" step="0.05" min="0.1"> mm</span></label>
+        </div>
+        <p class="tp-sub">El material, las velocidades y los costos se toman del panel izquierdo.</p>
+        <div id="tpOps"></div>
+        <div class="tp-actions">
+          <button id="tpAdd" class="btn">+ Operación</button>
+          <button id="tpDemo" class="btn" hidden>Usar herramental de ejemplo (U + O)</button>
+          <button id="tpRun" class="btn primary" disabled>Simular proceso</button>
+        </div>
+      </div>
       <div class="loading" id="loading" hidden><div class="spinner"></div><span id="loadingMsg">Cargando…</span></div>
     </div>
     <div class="transport">
@@ -143,14 +160,14 @@
       <h3>Desglose de costo</h3>
       <div class="costbar" id="costBar"></div>
       <table class="mini" id="costTable"></table>
-      <h3>Pieza y desarrollo</h3>
+      <h3 id="hPart">Pieza y desarrollo</h3>
       <table class="mini" id="partTable"></table>
-      <h3>Secuencia de doblado</h3>
+      <h3 id="hSeq">Secuencia de doblado</h3>
       <div class="tablewrap"><table class="seq" id="seqTable"></table></div>
       <h3>Lote</h3>
       <table class="mini" id="batchTable"></table>
       <div id="warnings"></div>
-      <p class="fine">Estimaciones de ingeniería: tonelaje por fórmula de doblado al aire, radio/factor K por regla práctica, recuperación elástica por material. Valida contra tu máquina y herramental.</p>
+      <p class="fine" id="fineNote">Estimaciones de ingeniería: tonelaje por fórmula de doblado al aire, radio/factor K por regla práctica, recuperación elástica por material. Valida contra tu máquina y herramental.</p>
     </div>
   </aside>
 </main>

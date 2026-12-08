@@ -428,10 +428,21 @@ export class PressBrake {
     });
     // mini perfil
     ctx.strokeStyle = '#2ee6a6'; ctx.lineWidth = 6;
-    const cx = 640, cy = 330, a = ((info.angleNow || 0) / 2) * Math.PI / 180;
-    ctx.beginPath(); ctx.moveTo(cx - 110 * Math.cos(a), cy - 110 * Math.sin(a)); ctx.lineTo(cx, cy); ctx.lineTo(cx + 110 * Math.cos(a), cy - 110 * Math.sin(a)); ctx.stroke();
-    ctx.fillStyle = '#c8d3df'; ctx.beginPath(); ctx.moveTo(cx - 14, cy - 120); ctx.lineTo(cx + 14, cy - 120); ctx.lineTo(cx, cy - 6); ctx.fill();
-    ctx.fillStyle = '#5c6b7a'; ctx.fillRect(cx - 70, cy + 6, 50, 60); ctx.fillRect(cx + 20, cy + 6, 50, 60);
+    const cx = 640, cy = 330;
+    if (info.section) {
+      // sección real de la lámina (herramental propio), ajustada al recuadro
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const [x, z] of info.section) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); }
+      const sc = Math.min(230 / Math.max(x1 - x0, z1 - z0, 60), 2.6), mx = (x0 + x1) / 2, mz = (z0 + z1) / 2;
+      ctx.lineWidth = 5; ctx.beginPath();
+      info.section.forEach(([x, z], i) => { const X = cx + (x - mx) * sc, Y = cy + 20 - (z - mz) * sc; if (i) ctx.lineTo(X, Y); else ctx.moveTo(X, Y); });
+      ctx.stroke();
+    } else {
+      const a = ((info.angleNow || 0) / 2) * Math.PI / 180;
+      ctx.beginPath(); ctx.moveTo(cx - 110 * Math.cos(a), cy - 110 * Math.sin(a)); ctx.lineTo(cx, cy); ctx.lineTo(cx + 110 * Math.cos(a), cy - 110 * Math.sin(a)); ctx.stroke();
+      ctx.fillStyle = '#c8d3df'; ctx.beginPath(); ctx.moveTo(cx - 14, cy - 120); ctx.lineTo(cx + 14, cy - 120); ctx.lineTo(cx, cy - 6); ctx.fill();
+      ctx.fillStyle = '#5c6b7a'; ctx.fillRect(cx - 70, cy + 6, 50, 60); ctx.fillRect(cx + 20, cy + 6, 50, 60);
+    }
     this.screenTex.needsUpdate = true;
   }
 }
