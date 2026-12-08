@@ -3,7 +3,9 @@
 //  - CSS: cada <link rel="stylesheet" href="css/…"> local se incrusta.
 //  - Piezas de ejemplo: samples/*.stp se incrustan en window.__TB_SAMPLES__ (id = nombre sin extensión).
 //  - Se elimina el <script type="importmap"> (ya no hace falta).
-// Uso: node tools/build.mjs [--out dist/SimuladorDobladoTubo.html] [--artifact]
+//  - --preset <archivo.json> (repetible): proyectos privados (tb-preset/1) en window.__TB_PRESETS__; la
+//    app abre el primero. Son datos del cliente: el HTML resultante NO se publica ni se versiona.
+// Uso: node tools/build.mjs [--out dist/SimuladorDobladoTubo.html] [--artifact] [--preset p.json ...]
 import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,9 +38,18 @@ for (const f of fs.readdirSync(path.join(root, 'samples')).filter((f) => /\.(stp
   samples[f.replace(/\.(stp|step)$/i, '')] = fs.readFileSync(path.join(root, 'samples', f), 'utf8');
 }
 const samplesTag = `<script>window.__TB_SAMPLES__=${JSON.stringify(samples).replace(/<\/script/gi, '<\\/script')};</script>`;
+const presets = [];
+process.argv.forEach((a, i) => {
+  if (a !== '--preset') return;
+  const f = process.argv[i + 1];
+  if (!f) throw new Error('--preset requiere un archivo .json');
+  presets.push(JSON.parse(fs.readFileSync(path.resolve(root, f), 'utf8')));
+});
+const scriptSafe = (v) => JSON.stringify(v).replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+const presetsTag = presets.length ? `<script>window.__TB_PRESETS__=${scriptSafe(presets)};</script>\n` : '';
 const moduleTag = /<script type="module" src="js\/app\.js"><\/script>/i;
 if (!moduleTag.test(html)) throw new Error('index.html debe cargar <script type="module" src="js/app.js"></script>');
-html = html.replace(moduleTag, () => `${samplesTag}\n<script type="module">\n${js}\n</script>`);
+html = html.replace(moduleTag, () => `${presetsTag}${samplesTag}\n<script type="module">\n${js}\n</script>`);
 
 // --artifact: page content only (the claude.ai Artifact host adds its own doctype/html/head/body).
 if (process.argv.includes('--artifact')) {
@@ -48,4 +59,4 @@ if (process.argv.includes('--artifact')) {
 }
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, html);
-console.log(`${path.relative(root, out)}  ${(Buffer.byteLength(html) / 1024 / 1024).toFixed(2)} MB`);
+console.log(`${path.relative(root, out)}  ${(Buffer.byteLength(html) / 1024 / 1024).toFixed(2)} MB${presets.length ? `  · ${presets.length} proyecto(s) privado(s)` : ''}`);

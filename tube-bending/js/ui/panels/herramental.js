@@ -161,6 +161,25 @@ export function mount(el, ctx) {
 
     const money = (v) => (cost ? fmtMoney(v, cost.currency, 0) : '—');
     const cards = [];
+    if (plan.tooling?.custom) {
+      const d = plan.tooling.dims ?? {};
+      const cadClrs = [...new Set((cur.lra?.bends ?? []).map((b) => fmt(b.clr, 1)))];
+      const box = (l, w, hgt) => [l, w, hgt].every((v) => Number(v) > 0) ? `${fmt(l, 1)} × ${fmt(w, 1)} × ${fmt(hgt, 1)} mm` : (Number(l) > 0 ? fmtMm(l) : '—');
+      cards.push(h('section', { class: 'pnl-card hm-imported', id: 'herramental-imported' },
+        h('header', { class: 'pnl-card-head' }, h('h3', null, `Herramental importado: ${plan.tooling.name}`), h('span', { class: 'pnl-card-sub' }, 'un solo nivel con las medidas del usuario')),
+        kv([
+          ['CLR del dado', fmtMm(d.dieClr, 1)],
+          ['CLR del CAD', cadClrs.length ? `${cadClrs.join(', ')} mm` : '—'],
+          ['Radio de ranura', fmtMm(d.grooveR, 2)],
+          ['Altura del dado', fmtMm(d.dieHeight)],
+          ['Mordaza (L × A × H)', box(d.clampLength, d.clampWidth, d.clampHeight)],
+          ['Dado de presión (L × A × H)', box(d.pressureDieLength, d.pressureDieWidth, d.pressureDieHeight)],
+          ['Limpiador', Number(d.wiperLength) > 0 ? fmtMm(d.wiperLength) : 'sin limpiador'],
+          Number(d.wiperHolderLength) > 0 ? ['Porta-limpiador', fmtMm(d.wiperHolderLength)] : null,
+        ]),
+        h('p', { class: 'pnl-note' }, 'El CLR final resulta del dado más la recuperación elástica (ver «Δ CLR vs CAD» en Proceso). '
+          + 'Los STEP del herramental se convierten a .json con tools/tooling/step_tooling.py.')));
+    }
     for (const s of stacks) {
       const { bendDie: bd, clampDie: cd, pressureDie: pd, wiperDie: wd } = s;
       cards.push(card(`Nivel ${s.level} · CLR ${fmtMm(s.clr)}`, `${fmt(s.clr / OD, 2)}×DE · dobleces ${bendsOf(s.level).join(', ') || '—'}`,
@@ -188,7 +207,11 @@ export function mount(el, ctx) {
     // Mandril
     const m = plan.mandrel;
     const mNote = [];
-    if (m.type !== 'none') {
+    if (m.type !== 'none' && m.source === 'usuario') {
+      mNote.push(h('p', { class: m.clearance > 0 ? 'pnl-note' : 'pnl-note pnl-note-warn' },
+        `Mandril definido por el usuario: DI mínimo que pasa ${fmtMm(m.diameter + m.clearance, 2)}, holgura ${fmtMm(m.clearance, 2)}`
+        + (m.clearance > 0 ? '.' : ' — el mandril no pasa por el tubo.')));
+    } else if (m.type !== 'none') {
       if (tube.variableWall) {
         const tMax = tube.maxWall, tMin = tube.minWall;
         const clr = (analysis?.bends ?? []).map((b) => b.mandrelClearance).filter(Number.isFinite);
@@ -200,9 +223,9 @@ export function mount(el, ctx) {
         mNote.push(h('p', { class: 'pnl-note' }, `Dimensionado al DI = DE − 2·t = ${fmtMm(m.diameter + m.clearance, 2)} menos la holgura diametral.`));
       }
     }
-    cards.push(card('Mandril', MANDREL_TYPE[m.type] ?? m.type,
+    cards.push(card('Mandril', `${MANDREL_TYPE[m.type] ?? m.type}${m.source === 'usuario' ? ' · definido por el usuario' : ''}`,
       m.type === 'none'
-        ? h('p', { class: 'pnl-note' }, 'No se requiere mandril para la relación DE/t y CLR/DE de esta pieza.')
+        ? h('p', { class: 'pnl-note' }, m.source === 'usuario' ? 'Sin mandril (elegido por el usuario).' : 'No se requiere mandril para la relación DE/t y CLR/DE de esta pieza.')
         : kv([
           ['Tipo', MANDREL_TYPE[m.type]],
           ['Diámetro', fmtMm(m.diameter, 2)],
