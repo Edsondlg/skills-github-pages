@@ -372,3 +372,15 @@
 .pp-cycle { font-family: var(--font-mono); font-size: var(--fs-sm); font-weight: 500; }
 .pp-row-fail td { color: var(--fail); }
 /* === end pieza-proceso === */
+
+/* ── Herramental importado, mandril del usuario y proyectos privados ─────────────────────────── */
+.pp-tool-src { margin: 0 0 6px; }
+.pp-toolcard .pp-row-end { gap: 6px; flex-wrap: wrap; }
+.pp-toolcard [hidden] { display: none !important; }
+.pp-fit { margin-top: 6px; }
+.pp-fit .pnl-kv dd .pnl-pill, .pp-fit .pnl-kv dd > span { vertical-align: middle; }
+.pp-delta-warn { color: var(--warn, #b45309); font-weight: 600; }
+.pp-projects { margin-bottom: 4px; }
+.pp-project .pp-sample-mat b { font-weight: 600; }
+.pnl-subhead[hidden], .pp-projects[hidden] { display: none; }
+.hm-imported { border-left: 3px solid var(--accent); }

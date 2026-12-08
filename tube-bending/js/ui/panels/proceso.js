@@ -148,6 +148,46 @@ export function mount(el, ctx) {
       field('proceso-lubrication', 'Lubricación', '', lube),
       field('proceso-ovality-limit', 'Límite de ovalidad', '%', ovLim)));
 
+  // ── Herramental y mandril ─────────────────────────────────────────────────────────────────
+  const toolSrc = h('p', { class: 'pp-tool-src', id: 'proc-tooling-source' });
+  const toolFile = h('input', { type: 'file', id: 'proc-tooling-file', accept: '.json,application/json', class: 'pp-file-input' });
+  toolFile.addEventListener('change', () => { const f = toolFile.files?.[0]; toolFile.value = ''; if (f) act('loadTooling', f); });
+  const toolGen = h('button', { type: 'button', id: 'proc-tooling-generated', class: 'pp-btn' }, 'Usar generado');
+  toolGen.addEventListener('click', () => act('clearTooling'));
+  const mType = h('select', { id: 'proc-mandrel-type', class: 'pp-select pp-select-sm' },
+    h('option', { value: 'auto' }, 'Automático'), h('option', { value: 'ball' }, 'Bolas'),
+    h('option', { value: 'plug' }, 'Tapón'), h('option', { value: 'none' }, 'Sin mandril'));
+  const mBalls = h('input', { type: 'number', id: 'proc-mandrel-balls', class: 'pp-input', inputmode: 'numeric', step: '1', min: '1', max: '8' });
+  const mDiam = h('input', { type: 'number', id: 'proc-mandrel-diameter', class: 'pp-input', inputmode: 'decimal', step: '0.1', min: '1' });
+  /** Envía el mandril del formulario; al pasar de automático a manual se parte del mandril actual del plan. */
+  function sendMandrel() {
+    const type = mType.value;
+    if (type === 'auto' || type === 'none') { act('setMandrel', type === 'auto' ? null : { type: 'none' }); return; }
+    const pm = cur.plan?.mandrel;
+    let d = readNumber(mDiam, { min: 1, max: 1e4 });
+    if (d === undefined) { mDiam.setAttribute('aria-invalid', 'true'); return; }
+    if (d == null) d = round(pm?.diameter > 0 ? pm.diameter : (cur.tube?.OD ?? 0) * 0.85, 1);
+    let n = readNumber(mBalls, { min: 1, max: 8 });
+    if (n === undefined) { mBalls.setAttribute('aria-invalid', 'true'); return; }
+    if (n == null) n = pm?.balls > 0 ? pm.balls : 3;
+    act('setMandrel', { type, balls: type === 'ball' ? Math.round(n) : 0, diameter: d });
+  }
+  mType.addEventListener('change', sendMandrel);
+  mBalls.addEventListener('change', sendMandrel);
+  mDiam.addEventListener('change', sendMandrel);
+  const ballsField = field('proc-mandrel-balls', 'N.º de bolas', '', mBalls);
+  const diamField = field('proc-mandrel-diameter', 'Diámetro', 'mm', mDiam);
+  const fitEl = h('div', { class: 'pp-fit', id: 'proc-mandrel-fit', 'aria-live': 'polite' });
+  const toolCard = h('section', { class: 'pnl-card pp-toolcard' },
+    h('header', { class: 'pnl-card-head' }, h('h3', null, 'Herramental y mandril')),
+    h('h4', { class: 'pnl-subhead' }, 'Herramental'),
+    toolSrc,
+    h('div', { class: 'pp-row-end' },
+      h('label', { class: 'pp-btn pp-btn-primary', for: 'proc-tooling-file' }, 'Cargar herramental (.json)'), toolFile, toolGen),
+    h('h4', { class: 'pnl-subhead' }, 'Mandril'),
+    h('div', { class: 'pp-form' }, field('proc-mandrel-type', 'Mandril', '', mType), ballsField, diamField),
+    fitEl);
+
   // ── Springback por doblez ─────────────────────────────────────────────────────────────────
   const sbBody = h('tbody');
   const sbCard = h('section', { class: 'pnl-card' },
@@ -155,8 +195,8 @@ export function mount(el, ctx) {
     h('div', { class: 'pnl-scroll' },
       h('table', { class: 'pnl-table pp-table' },
         h('thead', null, h('tr', null, [
-          ['n.º'], ['A final', '°'], ['A carga', '°'], ['Springback', '°'], ['CLR recup.', 'mm'], ['Avance', 'mm'], ['Comp.', 'mm'], ['Velocidad', '°/s'], ['Boost', '%'], ['Mordaza'],
-        ].map(([t, u], i) => h('th', { scope: 'col', class: i === 0 || i === 9 ? null : 'num' }, t, u ? h('span', { class: 'pp-unit' }, u) : null)))),
+          ['n.º'], ['A final', '°'], ['A carga', '°'], ['Springback', '°'], ['CLR dado', 'mm'], ['CLR recup.', 'mm'], ['Δ CLR vs CAD', 'mm'], ['Avance', 'mm'], ['Comp.', 'mm'], ['Velocidad', '°/s'], ['Boost', '%'], ['Mordaza'],
+        ].map(([t, u], i) => h('th', { scope: 'col', class: i === 0 || i === 11 ? null : 'num' }, t, u ? h('span', { class: 'pp-unit' }, u) : null)))),
         sbBody)));
 
   // ── Secuencia ─────────────────────────────────────────────────────────────────────────────
@@ -178,7 +218,7 @@ export function mount(el, ctx) {
   const interfEl = h('section', { class: 'pnl-card' });
   const msgsEl = h('section', { class: 'pnl-card' });
 
-  el.append(matCard, machCard, optCard, sbCard, seqCard, interfEl, msgsEl);
+  el.append(matCard, machCard, optCard, toolCard, sbCard, seqCard, interfEl, msgsEl);
 
   // ── Render ────────────────────────────────────────────────────────────────────────────────
   function renderMaterialSelect() {
@@ -256,6 +296,35 @@ export function mount(el, ctx) {
     syncValue(ovLim, o.ovalityLimitPct ?? null);
   }
 
+  function renderTooling() {
+    const t = cur.tooling, pt = cur.plan?.tooling;
+    setChildren(toolSrc, t
+      ? [h('span', { class: 'pnl-muted' }, 'Importado: '), h('b', null, t.name ?? pt?.name ?? 'Herramental del usuario')]
+      : h('span', null, 'Generado automáticamente', h('span', { class: 'pnl-muted' }, ' (reglas de diseño por doblez)')));
+    toolGen.disabled = !t;
+    const mode = cur.mandrelMode && cur.mandrelMode !== 'auto' ? cur.mandrelMode : null;
+    const m = cur.plan?.mandrel;
+    if (document.activeElement !== mType) mType.value = mode?.type ?? 'auto';
+    const type = mType.value;
+    ballsField.hidden = type !== 'ball';
+    diamField.hidden = type !== 'ball' && type !== 'plug';
+    syncValue(mBalls, mode?.type === 'ball' ? mode.balls : (m?.balls || null));
+    syncValue(mDiam, mode && mode.type !== 'none' ? mode.diameter : round(m?.diameter, 2));
+    if (!m || m.type === 'none') {
+      setChildren(fitEl, h('p', { class: 'pnl-note' }, mode ? 'Sin mandril (elegido por el usuario).' : 'El plan no requiere mandril.'));
+      return;
+    }
+    const idMin = m.diameter + (m.clearance ?? 0);
+    const fits = m.clearance > 0;
+    const warns = (cur.plan?.warnings ?? []).filter((w) => /mandril/i.test(w) && /no pasa|diámetro del mandril/i.test(w));
+    setChildren(fitEl,
+      h('dl', { class: 'pnl-kv' },
+        h('dt', null, 'Mandril del plan'), h('dd', null, `${m.type === 'ball' ? `${m.balls} bola${m.balls > 1 ? 's' : ''}` : 'Tapón'} Ø${fmt(m.diameter, 2)} mm${m.source === 'usuario' ? ' · usuario' : ' · automático'}`),
+        h('dt', null, 'DI mínimo que pasa'), h('dd', null, `${fmt(idMin, 2)} mm`),
+        h('dt', null, 'Holgura diametral'), h('dd', null, `${fmt(m.clearance, 2)} mm `, fits ? pill('ok', 'Pasa') : pill('fail', 'No pasa'))),
+      warns.length ? h('ul', { class: 'pp-msgs' }, warns.map((w) => h('li', null, statusIcon('warning'), h('span', null, w)))) : null);
+  }
+
   let sbRows = [];
   function renderSpringback() {
     const bends = cur.plan?.bends ?? [];
@@ -266,12 +335,16 @@ export function mount(el, ctx) {
     },
       h('th', { scope: 'row', class: 'pp-n' }, String(i + 1)),
       h('td', { class: 'num' }, fmt(b.angle, 2)), h('td', { class: 'num' }, fmt(b.angleLoad, 2)),
-      h('td', { class: 'num' }, fmt(b.springback, 2)), h('td', { class: 'num' }, fmt(b.clrAfter, 1)),
+      h('td', { class: 'num' }, fmt(b.springback, 2)),
+      h('td', { class: 'num', title: 'Radio del dado sobre el que se enrolla el tubo' }, fmt(b.clrDie, 1)),
+      h('td', { class: 'num' }, fmt(b.clrAfter, 1)),
+      h('td', { class: 'num' + (Math.abs(b.clrError) > 0.5 ? ' pp-delta-warn' : ''), title: `CLR final tras la recuperación elástica menos el CLR del CAD (${fmt(b.clrCAD, 1)} mm)` },
+        Number.isFinite(b.clrError) ? `${b.clrError > 0 ? '+' : ''}${fmt(b.clrError, 2)}` : '—'),
       h('td', { class: 'num', title: 'Recta de material avanzada antes del doblez (compensada por recuperación elástica)' }, fmt(b.feedLength, 1)),
       h('td', { class: 'num', title: 'Acortamiento del avance para conservar los puntos de intersección del CAD' }, b.feedCompensation ? `−${fmt(b.feedCompensation, 2)}` : '0'),
       h('td', { class: 'num' }, fmt(b.bendSpeed, 0)), h('td', { class: 'num' }, fmt(b.boostPct, 0)),
       h('td', null, b.clampOK ? pill('ok', 'OK') : h('span', { title: 'La recta frente al doblez es más corta que la mordaza' }, pill('warning', 'Corta')))));
-    setChildren(sbBody, sbRows.length ? sbRows : h('tr', null, h('td', { colspan: '10', class: 'pnl-empty' }, 'Sin dobleces.')));
+    setChildren(sbBody, sbRows.length ? sbRows : h('tr', null, h('td', { colspan: '12', class: 'pnl-empty' }, 'Sin dobleces.')));
     lastSel = undefined;
   }
 
@@ -324,7 +397,7 @@ export function mount(el, ctx) {
       a.length ? h('ul', { class: 'pp-msgs' }, a.map((s) => h('li', null, statusIcon('info'), h('span', null, s)))) : h('p', { class: 'pnl-empty' }, '—'));
   }
 
-  let lastMats = null, lastMachs = null, lastMatKey = null, lastPlanKey = null, lastOpts, lastInterf, lastSel, lastPhase;
+  let lastToolKey = null, lastMats = null, lastMachs = null, lastMatKey = null, lastPlanKey = null, lastOpts, lastInterf, lastSel, lastPhase;
   const changed = (a, b) => !a || a.some((v, i) => v !== b[i]);
   function update(ctx2) {
     cur = ctx2;
@@ -338,6 +411,8 @@ export function mount(el, ctx) {
       renderMachine(); renderSpringback(); renderSequence(); renderMessages();
       lastInterf = undefined;
     }
+    const tk = [ctx2.plan, ctx2.tooling, ctx2.mandrelMode];
+    if (changed(lastToolKey, tk)) { lastToolKey = tk; renderTooling(); }
     if (ctx2.options !== lastOpts) { lastOpts = ctx2.options; renderOptions(); }
     if (ctx2.interference !== lastInterf) { lastInterf = ctx2.interference; renderInterference(); }
 

@@ -12,10 +12,11 @@ import { buildKinematics } from './kinematics.js';
 import { createViewer } from './scene/viewer.js';
 import { buildStations } from './scene/tube-mesh.js';
 import { SAMPLES, loadSampleText } from './samples.js';
+import { parseTooling, toolingPlanOptions, parsePreset } from './tooling.js';
 import { h, svg, pill } from './ui/format.js';
 import { createTimeline } from './ui/timeline.js';
 import { createViewportOverlay, GROUPS } from './ui/viewport-overlay.js';
-import { setOrDelete, resolveMaterial, splitOptions, parkTime, remapTime, nearestStation, bendLabels } from './ui/app-state.js';
+import { setOrDelete, resolveMaterial, splitOptions, mandrelOption, presetPatch, parkTime, remapTime, nearestStation, bendLabels } from './ui/app-state.js';
 import * as pPieza from './ui/panels/pieza.js';
 import * as pProceso from './ui/panels/proceso.js';
 import * as pHerramental from './ui/panels/herramental.js';
@@ -36,7 +37,8 @@ const $ = (id) => document.getElementById(id);
 
 // ── estado ───────────────────────────────────────────────────────────────────────────────────
 const state = {
-  text: null, fileName: null, currentSampleId: null, importError: null,
+  text: null, fileName: null, currentSampleId: null, currentPresetId: null, importError: null,
+  tooling: null, mandrelMode: 'auto', // herramental importado (parseTooling) o null = generado; mandril 'auto' o manual
   front: 'A', materialId: null, materialOverrides: {}, machineId: 'auto', options: {}, costInputs: {},
   selection: { bend: PARK_BEND, s: null },
   t: 0, playing: false, speed: 1,
@@ -50,6 +52,7 @@ let ctx = null;
 let viewer = null;
 let simState = null;
 const mounted = new Map();       // tab id → { api, host }
+let presets = [];                // proyectos privados (parsePreset): window.__TB_PRESETS__ o ?preset=url
 
 // ── recálculo ────────────────────────────────────────────────────────────────────────────────
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
@@ -73,7 +76,9 @@ async function recompute(patch = {}, { park = false } = {}) {
     const lra = lraFromTube(tube, { front: next.front });
     const material = resolveMaterial(next.materialId, next.materialOverrides);
     if (!material) throw new Error(`Material "${next.materialId}" no encontrado`);
-    const { processOptions, mechanicsOptions } = splitOptions(next.options, next.machineId);
+    const { processOptions, mechanicsOptions } = splitOptions(next.options, next.machineId, {
+      tooling: next.tooling ? toolingPlanOptions(next.tooling) : null, mandrel: mandrelOption(next.mandrelMode),
+    });
     const machine = next.machineId === 'auto' ? undefined : MACHINES.find((m) => m.id === next.machineId);
     const plan = planProcess({ tube, lra, material, machine, options: processOptions });
     setProgress(0.45); await nextFrame(); if (id !== runId) return false;
@@ -89,7 +94,7 @@ async function recompute(patch = {}, { park = false } = {}) {
     const midIdx = plan.layout.bends.map((b) => nearestStation(stations, (b.s0 + b.s1) / 2));
     let interference = [];
     if (viewer) {
-      viewer.setup({ OD: tube.OD, plan, material });
+      viewer.setup({ OD: tube.OD, plan, material, tooling: next.tooling ?? null });
       buildTubeMesh(tube, stations, sampler, next.options);
       interference = kin.interference(viewer.getMachineVolumes(), tube.OD);
     }
@@ -153,7 +158,7 @@ const actions = {
     let text;
     try { text = await file.text(); } catch (err) { return fail(`No se pudo leer el archivo ${file.name}: ${err.message}`); }
     // Un archivo nuevo: se conserva el material; el espesor manual era de la pieza anterior.
-    return recompute({ text, fileName: file.name, currentSampleId: null, options: setOrDelete(state.options, 'wall', null) }, { park: true });
+    return recompute({ text, fileName: file.name, currentSampleId: null, currentPresetId: null, options: setOrDelete(state.options, 'wall', null) }, { park: true });
   },
   async loadSample(id) {
     const sample = SAMPLES.find((s) => s.id === id);
@@ -161,7 +166,7 @@ const actions = {
     let text;
     try { text = await loadSampleText(sample); } catch (err) { return fail(err.message); }
     return recompute({
-      text, fileName: sample.file, currentSampleId: sample.id,
+      text, fileName: sample.file, currentSampleId: sample.id, currentPresetId: null,
       materialId: sample.materialId ?? state.materialId, materialOverrides: sample.materialId && sample.materialId !== state.materialId ? {} : state.materialOverrides,
       options: setOrDelete(state.options, 'wall', null),
     }, { park: true });
@@ -170,6 +175,20 @@ const actions = {
   setMaterial(id) { return recompute({ materialId: id, materialOverrides: {} }); },
   setMaterialOverride(k, v) { return recompute({ materialOverrides: setOrDelete(state.materialOverrides, k, v) }); },
   setMachine(id) { return recompute({ machineId: id || 'auto' }); },
+  async loadTooling(file) {
+    if (!file) return false;
+    let tooling;
+    try { tooling = parseTooling(await file.text()); } catch (err) { return fail(`No se pudo leer el herramental ${file.name}: ${err.message}`); }
+    return recompute({ tooling });
+  },
+  clearTooling() { return recompute({ tooling: null }); },
+  /** spec { type: 'none'|'plug'|'ball', balls, diameter } o null = automático. */
+  setMandrel(spec) { const m = mandrelOption(spec); return recompute({ mandrelMode: m ?? 'auto' }); },
+  async loadPreset(id) {
+    const p = presets.find((x) => x.id === id);
+    if (!p) return fail(`Proyecto "${id}" no encontrado`);
+    return recompute(presetPatch(p, state), { park: true });
+  },
 };
 
 function fail(msg) {
@@ -184,6 +203,7 @@ function buildCtx() {
     tube: D?.tube ?? null, lra: D?.lra ?? null, plan: D?.plan ?? null, analysis: D?.analysis ?? null,
     sampler: D?.sampler ?? null, cost: D?.cost ?? null, material: D?.material ?? null, machine: D?.plan.machine ?? null,
     options: state.options, costInputs: state.costInputs,
+    tooling: state.tooling, mandrelMode: state.mandrelMode, presets, currentPresetId: state.currentPresetId,
     sim: { t: state.t, state: simState },
     selection: state.selection, fileName: state.fileName, importError: state.importError,
     samples: SAMPLES, currentSampleId: state.currentSampleId, materials: MATERIALS, machines: MACHINES,
@@ -431,6 +451,22 @@ async function initViewer() {
   new ResizeObserver(() => viewer.resize()).observe(el);
 }
 
+/**
+ * Proyectos privados: inyectados por tools/build.mjs --preset (window.__TB_PRESETS__) o, en desarrollo,
+ * descargados de ?preset=<url> (repetible). Un proyecto ilegible se omite con aviso.
+ */
+async function loadPresets() {
+  const raw = [...(Array.isArray(window.__TB_PRESETS__) ? window.__TB_PRESETS__ : [])];
+  for (const url of new URLSearchParams(location.search).getAll('preset')) {
+    try { const r = await fetch(url); if (!r.ok) throw new Error(`HTTP ${r.status}`); raw.push(await r.text()); } catch (err) { console.warn(`Proyecto ${url}:`, err); }
+  }
+  const out = [];
+  for (const p of raw) {
+    try { out.push(parsePreset(p)); } catch (err) { console.warn('Proyecto inválido:', err); }
+  }
+  return out;
+}
+
 // ── arranque ─────────────────────────────────────────────────────────────────────────────────
 async function init() {
   buildTheme();
@@ -444,7 +480,8 @@ async function init() {
   await initViewer();
   setColorMode(state.colorMode);
   requestAnimationFrame(tick);
-  await actions.loadSample(INITIAL_SAMPLE);
+  presets = await loadPresets();
+  if (!(presets.length && await actions.loadPreset(presets[0].id))) await actions.loadSample(INITIAL_SAMPLE);
   setColorMode(state.colorMode); // la leyenda depende de la pieza cargada
   setTab(state.tab);
 }

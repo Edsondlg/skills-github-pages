@@ -2,6 +2,7 @@
 // espesor t(s) cuando el calibre es variable, extremo inicial y datos que el STEP no trae (pared
 // manual, cordón), programa de doblado LRA y tabla de puntos de intersección XYZ.
 import { xyzTable } from '../../geometry.js';
+import { mandrelText } from '../app-state.js';
 import { h, svg, setChildren, fmt, fmtMm, statusIcon, niceTicks, r2 } from '../format.js';
 
 export const id = 'pieza';
@@ -104,9 +105,12 @@ export function mount(el, ctx) {
     if (f) cur.actions?.loadFile?.(f);
   });
   const samplesEl = h('div', { class: 'pp-samples' });
+  const projectsEl = h('div', { class: 'pp-samples pp-projects', id: 'pieza-projects' });
+  const projectsHead = h('h4', { class: 'pnl-subhead' }, 'Proyectos');
   const loadCard = h('section', { class: 'pnl-card' },
     h('header', { class: 'pnl-card-head' }, h('h3', null, 'Archivo'), fileNameEl),
     errorEl, drop,
+    projectsHead, projectsEl,
     h('h4', { class: 'pnl-subhead' }, 'Piezas de ejemplo'),
     samplesEl);
 
@@ -196,6 +200,22 @@ export function mount(el, ctx) {
 
   // ── Render ────────────────────────────────────────────────────────────────────────────────
   let lastSamples = null, lastSampleId, lastMaterials = null;
+  function renderProjects() {
+    const list = cur.presets ?? [];
+    projectsHead.hidden = projectsEl.hidden = !list.length;
+    setChildren(projectsEl, list.map((p) => {
+      const on = p.id === cur.currentPresetId;
+      return h('button', {
+        type: 'button', id: `pieza-project-${p.id}`, class: 'pp-sample pp-project' + (on ? ' is-on' : ''), 'aria-pressed': String(on),
+        onclick: () => cur.actions?.loadPreset?.(p.id),
+      },
+        h('span', { class: 'pp-sample-name' }, p.name),
+        p.description ? h('span', { class: 'pp-sample-desc' }, p.description) : null,
+        h('span', { class: 'pp-sample-mat' }, 'Herramental: ', h('b', null, p.tooling?.name ?? 'generado')),
+        h('span', { class: 'pp-sample-mat' }, 'Mandril: ', h('b', null, mandrelText(p.options?.mandrel))));
+    }));
+  }
+  let lastPresets, lastPresetId;
   function renderSamples() {
     const mats = cur.materials ?? [];
     setChildren(samplesEl, (cur.samples ?? []).map((s) => {
@@ -304,6 +324,10 @@ export function mount(el, ctx) {
     }
     fileNameEl.textContent = ctx2.fileName ?? '';
     fileNameEl.className = 'pnl-card-sub pp-drop-file';
+    if (ctx2.presets !== lastPresets || ctx2.currentPresetId !== lastPresetId) {
+      lastPresets = ctx2.presets; lastPresetId = ctx2.currentPresetId;
+      renderProjects();
+    }
     if (ctx2.samples !== lastSamples || ctx2.currentSampleId !== lastSampleId || ctx2.materials !== lastMaterials) {
       lastSamples = ctx2.samples; lastSampleId = ctx2.currentSampleId; lastMaterials = ctx2.materials;
       renderSamples();

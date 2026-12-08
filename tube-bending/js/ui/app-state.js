@@ -17,16 +17,56 @@ export function resolveMaterial(materialId, overrides) {
 }
 
 /**
- * Reparte las opciones de la UI: planProcess recibe todas (más machineId si no es 'auto');
- * analyzeBends / makeFieldSampler no reciben mandrelClearance (planProcess ya dimensiona el mandril
- * con ella; mecánica tomaría la holgura como si fuera la del mandril estándar).
+ * Reparte las opciones de la UI: planProcess recibe todas (más machineId si no es 'auto', el
+ * herramental importado y el mandril manual); analyzeBends / makeFieldSampler no reciben
+ * mandrelClearance, tooling ni mandrel (son opciones del planificador: mecánica toma el mandril y los
+ * dados del plan, y tomaría la holgura como si fuera la del mandril estándar).
+ * planExtras: { tooling: dims planas (toolingPlanOptions) | null, mandrel: { type, balls, diameter } | null }.
  */
-export function splitOptions(options, machineId) {
+export function splitOptions(options, machineId, planExtras = {}) {
+  const { mandrelClearance, machineId: _m, tooling: _t, mandrel: _md, ...mechanicsOptions } = options;
   const processOptions = { ...options };
+  delete processOptions.tooling; delete processOptions.mandrel;
   if (machineId && machineId !== 'auto') processOptions.machineId = machineId;
   else delete processOptions.machineId;
-  const { mandrelClearance, machineId: _m, ...mechanicsOptions } = options;
+  if (planExtras.tooling) processOptions.tooling = planExtras.tooling;
+  if (planExtras.mandrel) processOptions.mandrel = { ...planExtras.mandrel };
   return { processOptions, mechanicsOptions };
+}
+
+/** Modo del mandril → opción del planificador: 'auto' (o vacío) → null; manual → { type, balls, diameter }. */
+export function mandrelOption(mode) {
+  if (!mode || mode === 'auto' || !mode.type) return null;
+  if (mode.type === 'none') return { type: 'none', balls: 0, diameter: 0 };
+  return { type: mode.type, balls: mode.type === 'ball' ? Math.max(1, Math.round(Number(mode.balls) || 1)) : 0, diameter: Number(mode.diameter) || 0 };
+}
+
+/** Texto de un mandril para listas: "3 bolas Ø70 mm", "Tapón Ø70 mm", "Sin mandril", "Automático". */
+export function mandrelText(m) {
+  if (!m || m === 'auto' || !m.type) return 'Automático';
+  if (m.type === 'none') return 'Sin mandril';
+  const d = Number(m.diameter) > 0 ? ` Ø${fmt(Number(m.diameter), Number.isInteger(Number(m.diameter)) ? 0 : 1)} mm` : '';
+  if (m.type === 'plug') return `Tapón${d}`;
+  const n = Math.max(1, Math.round(Number(m.balls) || 1));
+  return `${n} bola${n > 1 ? 's' : ''}${d}`;
+}
+
+/**
+ * Parche de estado para un proyecto (preset ya interpretado por parsePreset, con `tooling` ya
+ * interpretado por parseTooling o null): pieza (texto STEP), material, frente, mandril y herramental.
+ * Se conservan las demás opciones del usuario salvo el espesor manual (era de la pieza anterior).
+ */
+export function presetPatch(preset, state) {
+  return {
+    text: preset.step, fileName: preset.fileName ?? `${preset.name}.stp`,
+    currentSampleId: null, currentPresetId: preset.id,
+    materialId: preset.materialId ?? state.materialId,
+    materialOverrides: preset.materialId && preset.materialId !== state.materialId ? {} : state.materialOverrides,
+    front: preset.front === 'B' ? 'B' : 'A',
+    mandrelMode: mandrelOption(preset.options?.mandrel) ? { ...mandrelOption(preset.options.mandrel) } : 'auto',
+    tooling: preset.tooling ?? null,
+    options: setOrDelete(state.options, 'wall', null),
+  };
 }
 
 /** Instante de "estacionamiento": a la mitad de la fase de doblado del doblez `bend` (o del último). */
