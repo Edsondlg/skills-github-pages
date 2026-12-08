@@ -334,7 +334,7 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
   const quill = new THREE.Group(); quill.name = 'colletExtension'; quill.visible = false;
   rot.add(quill);
   const s2 = plan?.setups?.[1];
-  if (s2?.mode === 'regrip') {
+  if (s2?.quillLength > 0) {
     const qL = s2.quillLength, qG = s2.quillGrip, qR = (s2.quillOD ?? OD - 3) / 2;
     const tEnd = plan?.layout?.wallAt ? plan.layout.wallAt(cutLength) : 0.1 * OD;
     const tipR = Math.max(0.3 * OD, OD / 2 - tEnd - 0.8);

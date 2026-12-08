@@ -206,3 +206,93 @@ for (const name of ['escape_5_dobleces', 'travesano_calibre_variable']) {
     }
   });
 }
+
+// ─── From the middle toward each end (setupMode 'centerOut') ───
+// Setup 1 from the other end makes bends split−1 … 0, the part is turned end for end and setup 2 from the
+// front end makes bends split … n−1: the formed bends always stay ahead of the head and the mandrel reaches
+// every bend; both ends are held by the collet extension.
+const planC = (name, options = {}) => plan2(name, { setupMode: 'centerOut', ...options });
+
+test('planner (centerOut): order from the middle out, fronts, extension and mandrel in both setups', () => {
+  const { plan } = planC('escape_5_dobleces', { setupSplit: 2 });
+  const ph = plan.sequence.phases, L = plan.layout;
+  assert.deepEqual(plan.setups.map((s) => s.front), ['B', 'A']);
+  assert.deepEqual(plan.setups.map((s) => s.bends), [[1, 0], [2, 3, 4]]);
+  assert.ok(plan.setups.every((s) => s.holder === 'quill' && s.mode === 'centerOut' && s.quillLength > 0));
+  assert.deepEqual(ph.filter((p) => p.type === 'bend').map((p) => p.bend), [1, 0, 2, 3, 4]);
+  assert.equal(ph.filter((p) => p.type === 'transfer').length, 1);
+  assert.equal(ph.filter((p) => p.type === 'load').length, 2);
+  assert.equal(ph.filter((p) => p.type === 'unload').length, 2);
+  for (const p of ph) if (p.type === 'bend') assert.match(p.label, p.bend < 2 ? /^Montaje 1 · / : /^Montaje 2 · /);
+  // setup 2 is placed at its first bend: the formed bends 1–2 lie ahead of the tangent
+  const kT = ph.findIndex((p) => p.type === 'transfer');
+  const load2 = ph[kT + 1];
+  assert.equal(load2.type, 'load');
+  assert.ok(Math.abs(load2.params.preFeed - L.bends[2].s0) < 1e-9);
+  assert.ok(load2.params.preFeed > L.bends[1].s1);
+  assert.deepEqual(ph.slice(kT + 1).filter((p) => p.type === 'feed').map((p) => p.bend), [3, 4]);
+  // setup 1 feeds from the other end: first to bend 2 (index 1), then on to bend 1 (index 0)
+  const feeds1 = ph.slice(0, kT).filter((p) => p.type === 'feed');
+  assert.deepEqual(feeds1.map((p) => p.bend), [1, 0]);
+  assert.ok(Math.abs(feeds1[0].params.distance - (L.cutLength - L.bends[1].s1)) < 1e-9);
+  assert.ok(Math.abs(feeds1[1].params.distance - (L.bends[1].s0 - L.bends[0].s1)) < 1e-9);
+  // the mandrel works at every bend
+  assert.ok(plan.bends.every((b) => b.mandrel === undefined));
+  if (plan.mandrel.type !== 'none') assert.deepEqual(ph.filter((p) => p.type === 'mandrelRetract').map((p) => p.bend), [1, 0, 2, 3, 4]);
+  assert.ok(!plan.warnings.some((w) => /sin mandril/.test(w)));
+  // the extension keeps the carriage behind the pressure die at the end of every bend
+  const Lq = plan.setups[1].quillLength;
+  plan.bends.forEach((b, i) => {
+    const st = plan.stacks[b.stack], arc = L.bends[i].s1 - L.bends[i].s0;
+    const held = i < 2 ? L.bends[i].s0 : L.cutLength - L.bends[i].s1;      // tangent → held end
+    assert.ok(Lq + held >= st.pressureDie.length - arc + 20 - 1e-6, `D${i + 1}`);
+    assert.ok(held >= plan.setups[1].quillGrip + 10 - 1e-6, `D${i + 1}: grip`);
+  });
+  for (let k = 1; k < ph.length; k++) assert.ok(Math.abs(ph[k].start - (ph[k - 1].start + ph[k - 1].duration)) < 1e-6);
+});
+
+for (const [name, split] of [['escape_5_dobleces', 2], ['travesano_calibre_variable', undefined], ['soporte_3d_hsla', undefined]]) {
+  test(`kinematics (centerOut): ${name} — final part and material frame match one setup; holder states`, () => {
+    const { tube, lra, plan } = planC(name, split ? { setupSplit: split } : {});
+    const one = planProcess({ tube, lra, material, options: {} });
+    const kin = buildProcessKinematics({ tube, lra, plan, OD: tube.OD });
+    const kin1 = buildProcessKinematics({ tube, lra, plan: one, OD: tube.OD });
+    assert.equal(kin.setups, 2); assert.equal(kin.mode, 'centerOut');
+    // compare by part station (both plans start the part at their front scrap)
+    const L = plan.layout, L1 = one.layout, n = 80, part = L.cutLength - L.frontScrap - L.tailScrap;
+    const S = Float64Array.from({ length: n }, (_, i) => L.frontScrap + (i / (n - 1)) * part);
+    const S1 = Float64Array.from(S, (s) => s - L.frontScrap + L1.frontScrap);
+    const endOf = (p) => { const r = p.sequence.phases.filter((x) => x.type === 'release').pop(); return r.start + r.duration; };
+    // points on the centerline and 40 mm along each local Y (material angle 0) and Z
+    const marks = (k, t, s) => {
+      const P = new Float64Array(16 * s.length); k.posesAt(t, s, P, null);
+      const out = [];
+      for (let m = 0; m < s.length; m++) {
+        const o = 16 * m, c = [P[o + 12], P[o + 13], P[o + 14]];
+        out.push(c, [c[0] + 40 * P[o + 4], c[1] + 40 * P[o + 5], c[2] + 40 * P[o + 6]], [c[0] + 40 * P[o + 8], c[1] + 40 * P[o + 9], c[2] + 40 * P[o + 10]]);
+      }
+      return out;
+    };
+    assert.ok(properRigidRms(marks(kin, endOf(plan), S), marks(kin1, endOf(one), S1)) < 0.05, 'final part and material frame');
+    // the turn and the setup-2 load join without jumps
+    const ph = plan.sequence.phases, load2 = ph.filter((p) => p.type === 'load')[1];
+    const S2 = Float64Array.from([0, L.cutLength / 2, L.cutLength]);
+    for (const t of [kin.transfer.start, kin.transfer.end, load2.start + load2.duration]) {
+      const a = kin.centerlineAt(t - 1e-4, S2), b = kin.centerlineAt(t + 1e-4, S2);
+      for (let m = 0; m < 3; m++) assert.ok(Math.hypot(a[m][0] - b[m][0], a[m][1] - b[m][1], a[m][2] - b[m][2]) < 1, `jump at t=${t.toFixed(2)}`);
+      assert.ok(Math.abs(kin.stateAt(t - 1e-6).carriageX - kin.stateAt(t + 1e-6).carriageX) < 1, `carriage jump at t=${t.toFixed(2)}`);
+    }
+    // during every bend: extension closed, carriage quillLength behind the held end and behind the pressure die
+    const Lq = plan.setups[1].quillLength, pd = plan.stacks[0].pressureDie.length;
+    for (const b of ph.filter((p) => p.type === 'bend')) {
+      for (const f of [0, 0.5, 1]) {
+        const t = b.start + f * b.duration, st = kin.stateAt(t);
+        assert.equal(st.holder, 'quill'); assert.equal(st.holderOpen, 0); assert.equal(st.mandrelOut, false);
+        assert.equal(st.setup, plan.bends[b.bend].setup);
+        const held = kin.centerlineAt(t, Float64Array.from([st.setup === 1 ? 0 : L.cutLength]))[0];
+        assert.ok(Math.abs(st.carriageX + Lq - held[0]) < 1e-6, `D${b.bend + 1}: carriage = held end − extension`);
+        assert.ok(st.carriageX <= st.pressureDieTravel - pd - 20 + 1e-6, `D${b.bend + 1}: carriage behind the pressure die`);
+      }
+    }
+  });
+}

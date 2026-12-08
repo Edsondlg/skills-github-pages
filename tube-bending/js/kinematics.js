@@ -45,6 +45,8 @@ export function buildKinematics({ lra, plan, OD }) {
   }
 
   const duration = plan.sequence.totalTime ?? phases.reduce((m, ph) => Math.max(m, ph.start + ph.duration), 0);
+  // A first `load` may place the tube already fed by params.preFeed mm (a part loaded at its first bend).
+  const preFeed = phases[0].type === 'load' ? Number(phases[0].params?.preFeed) || 0 : 0;
   // The collet releases the tube and backs off its grip length (+10 mm) before the part is unloaded.
   const colletBackoff = (plan.collet?.gripLength ?? 1.5 * OD) + 10;
 
@@ -131,7 +133,7 @@ export function buildKinematics({ lra, plan, OD }) {
     if (firstStack && (firstBend < 0 || phases.indexOf(firstStack) < firstBend)) level = firstStack.params.fromLevel;
     return {
       dieAngle: 0, clampOpen: 1, pressureDieOpen: 1, pressureDieTravel: 0, mandrelOffset: 0,
-      carriageX: -cutLength - (phases[0].type === 'load' ? LOAD_AXIAL : 0), colletRotation: 0, headY: stackY(level), activeStack: level,
+      carriageX: -cutLength + preFeed - (phases[0].type === 'load' ? LOAD_AXIAL : 0), colletRotation: 0, headY: stackY(level), activeStack: level,
       loadOffsetX: phases[0].type === 'load' ? -LOAD_AXIAL : 0, loadOffsetY: 0, loadOffsetZ: 0, mandrelOut: false,
     };
   }
@@ -182,6 +184,7 @@ export function buildKinematics({ lra, plan, OD }) {
   const zoneCache = [], stateCache = [];
   {
     let zs = initialZones(), st = initialState();
+    if (preFeed) applyOp(zs, { uniform: mat4Translation(preFeed, 0, 0) });
     for (let k = 0; k < phases.length; k++) {
       zoneCache.push(cloneZones(zs));
       stateCache.push(st);

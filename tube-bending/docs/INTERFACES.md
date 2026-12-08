@@ -113,7 +113,7 @@ Phase types, in order per bend i (zero-duration phases may be omitted):
 
 | type | params | effect |
 |---|---|---|
-| `load` | `{}` | (once, first) tube appears: drops in from +Y onto the axis; front end (s=0) at x = 0 |
+| `load` | `{ preFeed? }` | (first; again at the start of setup 2) tube appears: drops in from +Y onto the axis; front end (s=0) at x = 0, or at x = `preFeed` (`setupMode: 'centerOut'`, setup-2 load: the part is placed with its first setup-2 bend at the tangent, the formed bends ahead) |
 | `stackChange` | `{ fromLevel, toLevel }` | bend head shifts vertically so stack `toLevel` groove is at y = 0 |
 | `feed` | `{ distance }` | whole tube translates +X by `distance` (feed_i = s0_i − s1_{i−1}; feed_0 = s0_0) |
 | `rotate` | `{ angle }` | whole tube rotates by `angle` deg right-hand about the X axis (= LRA R_i) |
@@ -141,6 +141,15 @@ enters `quillGrip` mm into the tail; its length keeps the carriage ≥ 20 mm beh
 (length − wrapped arc), the wiper holder (`tooling.wiperHolderLength`, else 1.15·wiper length) and the die
 at the end of every setup-2 bend. `plan.setups[1] = { id: 2, front, bends, holder: 'quill', mode: 'regrip',
 quillLength, quillGrip, quillOD }`; the turned mode is `mode: 'flip'`.
+
+From the middle toward each end (`options.setupMode = 'centerOut'`): setup 1 feeds from the OTHER end and
+makes bends `k−1 … 0`; the part is turned end for end (`transfer`) and setup 2 feeds from the front end
+and makes bends `k … nb−1`. The formed bends always stay ahead of the head, the mandrel works at every
+bend, and both setups hold the end behind the tangent with the collet extension (sized as above for every
+bend; the end material must cover `quillGrip + 10` mm). The setup-2 `load` carries `preFeed = s0` of bend
+`k` (no feed before that bend; its rotation is the roll of the turned part, so none is emitted).
+`plan.setups = [{ id: 1, front: other end, bends: [k−1 … 0] }, { id: 2, front, bends: [k … nb−1] }]`, both
+with `holder: 'quill', mode: 'centerOut', quillLength, quillGrip, quillOD`.
 
 Kinematic composition (pose M(s) of station s): at load M(s) = translate(−s, 0, 0); each phase
 left-multiplies: feed d → T(d,0,0); rotate α → RotX(α); bend θ on [s0, s0+clr·θ] with
@@ -217,4 +226,4 @@ ToolState = { dieAngle, clampOpen /*0 closed..1 open*/, pressureDieOpen, pressur
               quillLength, quillGrip /* holder 'quill': carriageX = tube end − quillLength */ }
 ```
 Kinematics (`js/kinematics-setups.js`): `buildProcessKinematics({ tube, lra, plan, OD })` — same interface, plus
-`transfer: { start, end }` and `roll` (ψ, deg) with two setups (turned part), `regrip: { start, end }` without turning. Single setup (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.
+`transfer: { start, end }` and `roll` (ψ, deg) with two setups (turned part), `regrip: { start, end }` without turning, and `mode` (`plan.setups[1].mode`, default 'flip'). Single setup (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.

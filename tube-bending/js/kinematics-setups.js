@@ -92,19 +92,50 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   const duration = plan.sequence.totalTime;
   const L = plan.layout, cut = L.cutLength;
   const b1 = setups[0].bends, b2 = setups[1].bends;
-
-  // ─── engine 1 (front end, collet) ───
-  const sub = (idx, layoutBends) => ({
-    ...plan, layout: { ...L, bends: layoutBends }, bends: idx.map((i) => plan.bends[i]),
+  // Each engine runs in the material coordinate of its setup's front end: u = s, or cut − s when the
+  // setup works from the other end (flip: setup 2; centerOut: setup 1).
+  const planFront = lra.front === 'B' ? 'B' : 'A';
+  const rev1 = setups[0].front !== planFront, rev2 = setups[1].front !== planFront;
+  const u2 = (s) => (rev2 ? cut - s : s);
+  // Holder: flip → collet, then pinza; centerOut → collet extension (quill) in both setups.
+  const quill = setups[1].holder === 'quill' ? { quillLength: setups[1].quillLength, quillGrip: setups[1].quillGrip } : null;
+  const engine = (idx, rev, phases, totalTime) => buildKinematics({
+    lra: { ...lra, bends: idx.map((i) => lra.bends[i]) },
+    plan: {
+      ...plan, bends: idx.map((i) => plan.bends[i]), sequence: { phases, totalTime },
+      layout: { ...L, bends: idx.map((i) => (rev ? { s0: cut - L.bends[i].s1, s1: cut - L.bends[i].s0 } : { s0: L.bends[i].s0, s1: L.bends[i].s1 })), ...(rev ? { frontScrap: L.tailScrap, tailScrap: L.frontScrap } : {}) },
+    },
+    OD,
   });
-  const plan1 = { ...sub(b1, b1.map((i) => L.bends[i])), sequence: { phases: ph.slice(0, iT).map((p) => ({ ...p, bend: p.bend >= 0 ? b1.indexOf(p.bend) : -1 })), totalTime: tT0 } };
-  const e1 = buildKinematics({ lra: { ...lra, bends: b1.map((i) => lra.bends[i]) }, plan: plan1, OD });
 
-  // ─── engine 2 (other end, pinza) ───
-  const lay2 = b2.map((i) => ({ s0: cut - L.bends[i].s1, s1: cut - L.bends[i].s0 }));
+  // ─── engine 1 ───
+  const e1 = engine(b1, rev1, ph.slice(0, iT).map((p) => ({ ...p, bend: p.bend >= 0 ? b1.indexOf(p.bend) : -1 })), tT0);
+  // Setup 1 from the other end: its local frame (+X toward that end) is turned to the program's
+  // (+X toward the front end) by C1 = RotY(180°)·RotX(ρ). ρ puts the extrados of the first bend of
+  // setup 1 (+Z, die at −Z) at the material angle the program gives it, 90° − Σ R up to that bend.
+  let C1 = null;
+  if (rev1) {
+    let cumR = 0;
+    for (let k = 0; k <= b1[0]; k++) cumR += lra.bends[k].R || 0;
+    C1 = new Float64Array(16);
+    mat4Multiply(Float64Array.from([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1]), mat4RotationX((cumR - 180) * DEG, new Float64Array(16)), C1);
+  }
+  const U1 = { u: new Float64Array(0) }, C1tmp = new Float64Array(16);
+  function pos1(t, sArray, out, formed) {
+    if (!rev1) return e1.posesAt(t, sArray, out, formed);
+    const n = sArray.length;
+    if (U1.u.length !== n) U1.u = new Float64Array(n);
+    for (let m = 0; m < n; m++) U1.u[m] = cut - sArray[m];
+    e1.posesAt(t, U1.u, out, formed);
+    for (let m = 0; m < n; m++) { mat4Multiply(out.subarray(16 * m, 16 * m + 16), C1, C1tmp); out.set(C1tmp, 16 * m); }
+    return out;
+  }
+
+  // ─── engine 2 ───
   const phases2 = ph.slice(iT + 1).map((p) => ({ ...p, start: p.start - tT1, bend: p.bend >= 0 ? b2.indexOf(p.bend) : -1 }));
-  const plan2 = { ...sub(b2, lay2), layout: { ...L, bends: lay2, frontScrap: L.tailScrap, tailScrap: L.frontScrap }, sequence: { phases: phases2, totalTime: duration - tT1 } };
-  const e2 = buildKinematics({ lra: { ...lra, bends: b2.map((i) => lra.bends[i]) }, plan: plan2, OD });
+  const e2 = engine(b2, rev2, phases2, duration - tT1);
+  // centerOut: the setup-2 load places the part at its first bend (params.preFeed, see buildKinematics).
+  const pre2 = phases2[0]?.type === 'load' ? Number(phases2[0].params?.preFeed) || 0 : 0;
 
   // Pinza: on the straight just before the bends formed in setup 1 (setup-2 coordinates).
   const sForm2 = cut - Math.max(...b1.map((i) => L.bends[i].s1));   // s' where the formed region begins
@@ -120,15 +151,19 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
     let c = P1cache.get(sArray);
     if (!c) {
       c = { P: new Float64Array(16 * sArray.length), F: new Float64Array(sArray.length) };
-      e1.posesAt(tT0, sArray, c.P, c.F); P1cache.set(sArray, c);
+      pos1(tT0, sArray, c.P, c.F); P1cache.set(sArray, c);
     }
     return c;
   };
   const P1of = (sArray) => P1entry(sArray).P;
-  const endB = new Float64Array(16); e1.posesAt(tT0, Float64Array.from([cut]), endB, null);
+  // W puts the still-straight stretch holding the setup-2 bends on the machine axis: station s at
+  // x = −u2(s), local frame turned to the setup-2 engine's (RotY(180°) when it runs from the other end).
+  const sRef = L.bends[b2[0]].s0;
+  const Pref = new Float64Array(16); pos1(tT0, Float64Array.from([sRef]), Pref, null);
   const RotY180 = Float64Array.from([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1]);
   const W = new Float64Array(16);
-  mat4Multiply(RotY180, mat4InvertRigid(endB, new Float64Array(16)), W);
+  mat4Multiply(mat4Translation(-u2(sRef), 0, 0, new Float64Array(16)), rev2 ? RotY180 : mat4RotationX(0, new Float64Array(16)), W);
+  mat4Multiply(W, mat4InvertRigid(Pref, new Float64Array(16)), W);
 
   // ─── roll ψ: finished part of setup 2 must match the program shape ───
   const ref = (() => {
@@ -141,12 +176,12 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   })();
   const tEnd2 = (() => { const r = phases2.filter((p) => p.type === 'release').pop(); return r.start + r.duration; })();
   const E2end = new Float64Array(16 * ref.s.length);
-  e2.posesAt(tEnd2, Float64Array.from(ref.s, (s) => cut - s), E2end, null);
+  e2.posesAt(tEnd2, Float64Array.from(ref.s, u2), E2end, null);
   const P1ref = P1of(ref.s);
   const tmpA = new Float64Array(16), tmpB = new Float64Array(16), tmpC = new Float64Array(16), Rx = new Float64Array(16), Ts = new Float64Array(16);
   function composeOne(E, o, s, psi, P, po, out) {
-    // out = E·RotX(ψ)·T(s')·W·P1(s), s' = cut − s
-    mat4RotationX(psi, Rx); mat4Translation(cut - s, 0, 0, Ts);
+    // out = E·RotX(ψ)·T(u)·W·P1(s), u = u2(s)
+    mat4RotationX(psi, Rx); mat4Translation(u2(s), 0, 0, Ts);
     mat4Multiply(E.subarray(o, o + 16), Rx, tmpA);
     mat4Multiply(tmpA, Ts, tmpB);
     mat4Multiply(tmpB, W, tmpC);
@@ -176,6 +211,7 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   // reverse of the unload; there is no mandrel to slide over in setup 2).
   const zc = unloadClearance(OD);
   const RW = new Float64Array(16); mat4Multiply(mat4RotationX(psi, new Float64Array(16)), W, RW);
+  if (pre2) mat4Multiply(mat4Translation(pre2, 0, 0, new Float64Array(16)), RW, RW);
   const H = new Float64Array(16); mat4Multiply(mat4Translation(0, LIFT, zc, new Float64Array(16)), RW, H);
   const load2 = phases2.find((p) => p.type === 'load');
   const load2End = load2 ? load2.start + load2.duration : 0;
@@ -185,7 +221,7 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   };
   const center = (() => { // part centroid in the setup-1 final placement
     const n = 40, S = Float64Array.from({ length: n }, (_, i) => (i / (n - 1)) * cut), P = new Float64Array(16 * n);
-    e1.posesAt(tT0, S, P, null);
+    pos1(tT0, S, P, null);
     const c = [0, 0, 0]; for (let i = 0; i < n; i++) { c[0] += P[16 * i + 12] / n; c[1] += P[16 * i + 13] / n; c[2] += P[16 * i + 14] / n; }
     return c;
   })();
@@ -225,8 +261,37 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   // ─── public interface ───
   const which = (t) => (t < tT0 ? 1 : t < tT1 ? 0 : 2);
   const lastState1 = e1.stateAt(tT0);
+  // Collet extension (centerOut): the carriage rides quillLength behind the held end; it opens and backs
+  // off with the unload, moves during the turn to quillGrip behind its setup-2 position and enters the
+  // new held end at the end of the setup-2 load.
+  const quillOpen = (st, last) => (st.phase === 'unload' ? Math.min(1, st.progress / 0.15) : st.phaseIndex === last && st.phase === 'return' ? 1 : 0);
+  function stateQuill(t, w) {
+    const Lq = quill.quillLength, gq = quill.quillGrip;
+    if (w === 1) { const st = e1.stateAt(t); return { ...st, ...quill, setup: 1, holder: 'quill', holderOpen: quillOpen(st, iT - 1), carriageX: st.carriageX - Lq, pdLengthScale: 1 }; }
+    const xIn = e2.stateAt(load2End).carriageX - Lq - gq;    // setup-2 carriage before the grip enters
+    if (w === 0) {
+      const p = (t - tT0) / (tT1 - tT0), x0 = lastState1.carriageX - Lq;
+      return {
+        ...lastState1, ...quill, phaseIndex: iT, phase: 'transfer', progress: p, bendIndex: -1, label: ph[iT].label,
+        setup: 2, holder: 'quill', holderOpen: 1, carriageX: x0 + (xIn - x0) * smoothstep(p), mandrelOut: true,
+        colletRotation: 0, clampOpen: 1, pressureDieOpen: 1, dieAngle: 0, loadOffsetX: 0, loadOffsetY: 0, loadOffsetZ: 0, pdLengthScale: 1,
+      };
+    }
+    let st = e2.stateAt(t - tT1);
+    const k = st.phaseIndex;
+    if (st.phase === 'load') {                           // part placed from above, then mandrel and extension go in
+      const p = st.progress, b = smoothstep(Math.max(0, (p - 0.8) / 0.2));
+      st = { ...e2.stateAt(load2End), phaseIndex: k + iT + 1, phase: 'load', progress: p, label: st.label, bendIndex: -1 };
+      return { ...st, ...quill, setup: 2, holder: 'quill', holderOpen: 1 - b, carriageX: xIn + gq * b, mandrelOut: p < 0.8, pdLengthScale: 1 };
+    }
+    return {
+      ...st, ...quill, phaseIndex: k + iT + 1, bendIndex: st.bendIndex >= 0 ? b2[st.bendIndex] : -1,
+      setup: 2, holder: 'quill', holderOpen: quillOpen(st, phases2.length - 1), carriageX: st.carriageX - Lq, pdLengthScale: 1,
+    };
+  }
   function stateAt(t) {
     const w = which(t);
+    if (quill) return stateQuill(t, w);
     if (w === 1) return { ...e1.stateAt(t), setup: 1, holder: 'collet', holderOpen: 0, pdLengthScale: 1 };
     if (w === 0) {
       const p = (t - tT0) / (tT1 - tT0);
@@ -262,7 +327,7 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
   const tmpOut = new Float64Array(16);
   function posesAt(t, sArray, outPoses, outFormed) {
     const w = which(t), n = sArray.length;
-    if (w === 1) return e1.posesAt(t, sArray, outPoses, outFormed);
+    if (w === 1) return pos1(t, sArray, outPoses, outFormed);
     // formed in setup 1 (all bends of setup 1 are complete during the transfer and setup 2)
     const { P: P1, F: f1 } = P1entry(sArray);
     if (w === 0) {
@@ -285,7 +350,7 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
       return outPoses;
     }
     if (!E.buf || E.buf.length !== 16 * n) { E.buf = new Float64Array(16 * n); E.s2 = new Float64Array(n); E.f2 = new Float64Array(n); }
-    for (let m = 0; m < n; m++) E.s2[m] = cut - sArray[m];
+    for (let m = 0; m < n; m++) E.s2[m] = u2(sArray[m]);
     e2.posesAt(t - tT1, E.s2, E.buf, E.f2);
     for (let m = 0; m < n; m++) {
       composeOne(E.buf, 16 * m, sArray[m], psi, P1, 16 * m, tmpA);
@@ -318,8 +383,8 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
         for (const vol of volumes) {
           const key = k + '|' + vol.name; if (seen.has(key)) continue;
           for (let i = 0; i < ns; i++) {
-            const s2 = cut - S[i];
-            if (!(s2 < sTan2 - 1.5 * od || s2 > sForm2 + 5)) continue;
+            const s2 = u2(S[i]);
+            if (!(s2 < sTan2 - 1.5 * od || (!quill && s2 > sForm2 + 5))) continue;
             const x = P[16 * i + 12], y = P[16 * i + 13], z = P[16 * i + 14];
             if (x >= vol.min[0] - r && x <= vol.max[0] + r && y >= vol.min[1] - r && y <= vol.max[1] + r && z >= vol.min[2] - r && z <= vol.max[2] + r) {
               seen.add(key); hits.push({ phaseIndex: k + iT + 1, bend: p2.bend >= 0 ? b2[p2.bend] : -1, volume: vol.name, point: [x, y, z], s: S[i], t });
@@ -332,7 +397,7 @@ function buildTwoSetups({ tube, lra, plan, OD }) {
     return hits;
   }
 
-  return { stateAt, posesAt, centerlineAt, interference, duration, setups: 2, transfer: { start: tT0, end: tT1 }, roll: psi / DEG, fitRms };
+  return { stateAt, posesAt, centerlineAt, interference, duration, setups: 2, mode: setups[1].mode ?? 'flip', transfer: { start: tT0, end: tT1 }, roll: psi / DEG, fitRms };
 }
 
 // ─── small quaternion helpers (rotation part of a column-major mat4) ───
