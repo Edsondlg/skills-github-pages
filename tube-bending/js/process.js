@@ -59,7 +59,10 @@ function partWallProfile(tube, front, options, warnings, assumptions) {
 /**
  * planProcess({ tube, lra, material, machine?, options? }) → plan (docs/INTERFACES.md §7).
  * options: { machineId, wall (manual wall, mm), springbackFactor (default 1), boost ('auto' | %),
- *            mandrelClearance (mm) }
+ *            mandrelClearance (mm),
+ *            tooling: imported tooling dims (tb-tooling/1 `dims` + name) → one die stack with the user's
+ *                     die CLR, clamp, pressure die and wiper instead of the generated ones,
+ *            mandrel: { type: 'none'|'plug'|'ball', balls, diameter, pitch? } → user's mandrel }
  */
 export function planProcess({ tube, lra, material, machine, options = {} }) {
   if (!lra?.bends?.length) throw new Error('La pieza no tiene dobleces: no hay proceso de doblado que planear');
@@ -72,6 +75,15 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
 
   // ─── 1. Part wall profile and per-bend quantities (part coordinates from the front end) ───
   const wall = partWallProfile(tube, front, opts, warnings, assumptions);
+  const tooling = opts.tooling && Number(opts.tooling.dieClr) > 0 ? opts.tooling : null;
+  // Radius the tube is actually wrapped on: the imported die's CLR, else the CAD CLR (generated die).
+  const dieClrOf = (b) => (tooling ? Number(tooling.dieClr) : b.clr);
+  if (tooling) {
+    assumptions.push(`Herramental importado "${tooling.name ?? 'usuario'}": dado CLR ${f1(tooling.dieClr)} mm, mordaza ${f1(tooling.clampLength)} mm, dado de presión ${f1(tooling.pressureDieLength)} mm${tooling.wiperLength ? `, limpiador ${f1(tooling.wiperLength)} mm` : ''}`);
+    if (tooling.grooveR && Math.abs(2 * tooling.grooveR - OD) > 0.02 * OD) warnings.push(`La ranura del dado importado (Ø${f1(2 * tooling.grooveR)} mm) no corresponde al DE del tubo (${f1(OD)} mm)`);
+    const off = lra.bends.filter((b) => Math.abs(b.clr - tooling.dieClr) > 0.1);
+    if (off.length) assumptions.push(`El dado importado (CLR ${f1(tooling.dieClr)} mm) dobla con un radio distinto al del CAD (${[...new Set(off.map((b) => f1(b.clr)))].join(', ')} mm): el CLR final resulta de la recuperación elástica`);
+  }
   const partLength = lraLength(lra);
   const info = [];
   {
@@ -85,12 +97,13 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       const t = sum / WALL_SAMPLES;
       // Springback compensation: overbend by the model springback × user calibration factor.
       // The arc length is conserved on release, so the relaxed radius is clr·angleLoad/A.
-      const sb = springback({ material, OD, t, clr: b.clr, angle: b.A });
+      const dieClr = dieClrOf(b);
+      const sb = springback({ material, OD, t, clr: dieClr, angle: b.A });
       const springbackDeg = sb.springback * opts.springbackFactor;
       const angleLoad = b.A + springbackDeg;
-      const rec = recommendTooling({ material, OD, t, clr: b.clr, angle: b.A });
-      const moment = bendingMoment({ material, OD, t, clr: b.clr });
-      info.push({ p0, p1, t, springback: springbackDeg, angleLoad, clrAfter: b.clr * angleLoad / b.A, rec, moment });
+      const rec = recommendTooling({ material, OD, t, clr: dieClr, angle: b.A });
+      const moment = bendingMoment({ material, OD, t, clr: dieClr });
+      info.push({ p0, p1, t, dieClr, springback: springbackDeg, angleLoad, clrAfter: dieClr * angleLoad / b.A, rec, moment });
       sp = p1;
     }
   }
@@ -116,8 +129,9 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // ─── 2. Stacks: one per distinct CLR; level 0 (bottom) = most used CLR (ties: first used) ───
   const groups = [];
   lra.bends.forEach((b, i) => {
-    let g = groups.find((x) => Math.abs(x.clr - b.clr) <= CLR_TOL);
-    if (!g) { g = { clr: b.clr, bends: [], first: i }; groups.push(g); }
+    const clr = dieClrOf(b);
+    let g = groups.find((x) => Math.abs(x.clr - clr) <= CLR_TOL);
+    if (!g) { g = { clr, bends: [], first: i }; groups.push(g); }
     g.bends.push(i);
   });
   groups.sort((a, b) => b.bends.length - a.bends.length || a.first - b.first);
@@ -126,16 +140,18 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
 
   // Die height (all stacks share the OD): max(1.6·OD, OD + 25) — groove centred, ≥ 12.5 mm land
   // above and below the groove.
-  const dieHeight = Math.max(1.6 * OD, OD + 25);
+  const dieHeight = tooling?.dieHeight > 0 ? Number(tooling.dieHeight) : Math.max(1.6 * OD, OD + 25);
   // Clamp die length: recommendTooling.clampLengthFactor·OD (worst bend of the stack), never
   // below 1.5·OD (minimum grip for a smooth clamp on mild steel).
-  const clampLen = groups.map((g) => Math.max(1.5, ...g.bends.map((i) => info[i].rec.clampLengthFactor)) * OD);
+  const clampLen = groups.map((g) => (tooling?.clampLength > 0 ? Number(tooling.clampLength)
+    : Math.max(1.5, ...g.bends.map((i) => info[i].rec.clampLengthFactor)) * OD));
 
   // ─── 3. Scrap ───
   // Front scrap: the clamp grips the straight ahead of the tangent (L_i). If the first straight is
   // shorter than the clamp, grip material is added at the front and trimmed after bending.
-  const clampOK = feedL.map((L, i) => L >= clampLen[stackOf[i]] - 1e-9);
-  const frontScrap = clampOK[0] ? 0 : clampLen[stackOf[0]] - feedL[0];
+  // A straight within max(1 mm, 1 %) of the clamp length still grips it (tooling made for the part).
+  const clampOK = feedL.map((L, i) => L >= clampLen[stackOf[i]] - Math.max(1, 0.01 * clampLen[stackOf[i]]));
+  const frontScrap = clampOK[0] ? 0 : Math.max(0, clampLen[stackOf[0]] - feedL[0]);
   // Collet: grip length max(1.5·OD, 40 mm); body OD + 30 mm (jaw and nose wall).
   const collet = { gripLength: Math.max(1.5 * OD, 40), OD: OD + 30 };
   // Tail scrap: at the last bend the collet must grip gripLength of material and keep a safety gap
@@ -155,8 +171,8 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   lra.bends.forEach((b, i) => {
     zone(feedL[i], b.L); // compensated material straight ↦ CAD straight
     const s0 = m;
-    // Material wrapped on the die: clr·rad(angleLoad) of tube maps onto clr·rad(A) of the part.
-    zone(b.clr * info[i].angleLoad * DEG, b.clr * b.A * DEG);
+    // Material wrapped on the die: dieClr·rad(angleLoad) of tube maps onto clr·rad(A) of the part.
+    zone(info[i].dieClr * info[i].angleLoad * DEG, b.clr * b.A * DEG);
     layoutBends.push({ s0, s1: m });
   });
   zone(tailL, lra.tail);
@@ -187,6 +203,19 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     const serrated = g.bends.some((i) => info[i].rec.serratedClamp);
     const wiperRequired = g.bends.some((i) => info[i].rec.wiperRequired);
     const yOffset = k * dieHeight + dieHeight / 2; // Σ heights of lower levels + own half height
+    if (tooling) {
+      const T = tooling;
+      return {
+        level: k, clr, yOffset, source: 'importado',
+        bendDie: {
+          clr, grooveR: Number(T.grooveR) || OD / 2, outerR: Number(T.dieOuterR) || clr,
+          hubR: Math.max(clr - OD / 2 - 0.6 * OD, 0.25 * clr), height: dieHeight, clampLength: clampLen[k],
+        },
+        clampDie: { length: clampLen[k], height: Number(T.clampHeight) || dieHeight, width: Number(T.clampWidth) || 0.75 * OD, serrated: T.serrated ?? serrated },
+        pressureDie: { length: Number(T.pressureDieLength) || clr * maxLoad * DEG + 2 * OD, height: Number(T.pressureDieHeight) || dieHeight, width: Number(T.pressureDieWidth) || 0.9 * OD },
+        wiperDie: { required: Number(T.wiperLength) > 0, length: Number(T.wiperLength) || 0, rake: T.wiperRake ?? 1, tipOffset: T.wiperTipOffset ?? 0.5, thickness: 0.08 * OD },
+      };
+    }
     return {
       level: k, clr, yOffset,
       bendDie: {
@@ -216,7 +245,27 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       || (rec.mandrelType === worst.mandrelType && rec.balls > worst.balls)) worst = rec;
   }
   let mandrel;
-  if (worst.mandrelType === 'none') {
+  // Smallest ID that slides over the mandrel: max wall over [0, cutLength] (see below).
+  let tPassAll = Math.max(wallAt(0), wallAt(cutLength));
+  for (const b of breakpoints) tPassAll = Math.max(tPassAll, wallAt(b));
+  const userM = opts.mandrel && opts.mandrel.type ? opts.mandrel : null;
+  if (userM && userM.type !== 'none') {
+    const balls = userM.type === 'ball' ? Math.max(1, Math.round(Number(userM.balls) || 1)) : 0;
+    const diameter = Number(userM.diameter);
+    const idMin = OD - 2 * tPassAll;
+    const pitch = Number(userM.pitch) > 0 ? Number(userM.pitch) : 0.5 * OD;
+    mandrel = {
+      type: userM.type, diameter, balls, pitch, ballWidth: balls ? 0.3 * OD : 0, shankLength: 3 * OD,
+      noseProjection: (userM.type === 'plug' ? 0.25 : 0.15) * OD, rodLength: cutLength + 300,
+      retract: (balls + 1) * pitch, clearance: idMin - diameter, source: 'usuario',
+    };
+    assumptions.push(`Mandril del usuario: ${userM.type === 'ball' ? `${balls} bola${balls > 1 ? 's' : ''}` : 'tapón'} Ø${f1(diameter)} mm; DI mínimo que pasa ${f1(idMin)} mm (pared ${tPassAll.toFixed(2)} mm), holgura ${f1(idMin - diameter)} mm`);
+    if (!(diameter > 0)) warnings.push('Capture el diámetro del mandril');
+    else if (diameter > idMin - 1e-9) warnings.push(`El mandril Ø${f1(diameter)} mm no pasa por el DI mínimo del tubo (${f1(idMin)} mm, pared ${tPassAll.toFixed(2)} mm)`);
+  } else if (userM && userM.type === 'none') {
+    mandrel = { type: 'none', diameter: 0, balls: 0, pitch: 0, ballWidth: 0, shankLength: 0, noseProjection: 0, rodLength: 0, retract: 0, clearance: null, source: 'usuario' };
+    assumptions.push('Sin mandril (elegido por el usuario)');
+  } else if (worst.mandrelType === 'none') {
     mandrel = { type: 'none', diameter: 0, balls: 0, pitch: 0, ballWidth: 0, shankLength: 0, noseProjection: 0, rodLength: 0, retract: 0, clearance: null };
   } else {
     // The mandrel must pass the smallest ID that slides over it. At load the front end sits at the
@@ -246,7 +295,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
 
   // ─── 7. Machine ───
   const maxTorque = Math.max(...info.map((x) => TORQUE_FRICTION * x.moment));
-  const maxClr = Math.max(...lra.bends.map((b) => b.clr));
+  const maxClr = Math.max(...info.map((x) => x.dieClr));
   let mach = machine;
   if (!mach && opts.machineId) {
     mach = MACHINES.find((x) => x.id === opts.machineId);
@@ -288,6 +337,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       index: i, stack: stackOf[i], angle: b.A, angleLoad: x.angleLoad, springback: x.springback,
       clrAfter: x.clrAfter, boostPct, bendSpeed: mach.bendSpeed * f, clampOK: clampOK[i], wall: x.t, notes,
       feedLength: feedL[i], feedCompensation: b.L - feedL[i],
+      clrDie: x.dieClr, clrCAD: b.clr, clrError: x.clrAfter - b.clr,
     };
   });
   if (material.family === 'AHSS') assumptions.push(`Velocidad de doblado ×${isMS(material) ? SPEED.ms : SPEED.ahss} por ${isMS(material) ? 'acero martensítico' : 'AHSS'}`);
@@ -312,7 +362,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     if (b.R !== 0) add('rotate', i, Math.abs(b.R) / mach.rotSpeed + ROTATE_SETTLE, `Giro ${signed(b.R)}°`, { angle: b.R });
     add('clamp', i, mach.clampTime, 'Cierre de mordaza y dado de presión');
     add('bend', i, pb.angleLoad / pb.bendSpeed, `Doblez ${i + 1}: ${f1(pb.angleLoad)}° (carga)`,
-      { angleLoad: pb.angleLoad, clr: b.clr, boostPct: pb.boostPct });
+      { angleLoad: pb.angleLoad, clr: pb.clrDie, boostPct: pb.boostPct });
     if (mandrel.type !== 'none') add('mandrelRetract', i, MANDREL_RETRACT_TIME, `Retracción del mandril ${f1(mandrel.retract)} mm`, { distance: mandrel.retract });
     add('release', i, mach.releaseTime, `Liberación: recuperación elástica a ${f1(b.A)}°`, { angleLoad: pb.angleLoad, angleFinal: b.A });
     add('return', i, pb.angleLoad / mach.returnSpeed, 'Retorno del dado', { angle: pb.angleLoad });
@@ -322,6 +372,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
 
   return {
     machine: mach, stacks, mandrel, collet, bends, layout,
+    tooling: tooling ? { name: tooling.name ?? 'Herramental del usuario', custom: true, dims: { ...tooling } } : { custom: false },
     sequence: { phases, totalTime },
     options: opts, warnings, assumptions,
   };
