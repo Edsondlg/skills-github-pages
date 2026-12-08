@@ -8,9 +8,12 @@ import { analyzeBends, makeFieldSampler } from '../mechanics.js';
 import { buildKinematics } from '../kinematics.js';
 import { createViewer } from '../scene/viewer.js';
 import { buildStations } from '../scene/tube-mesh.js';
+import { parsePreset, toolingPlanOptions } from '../tooling.js';
 
 const SAMPLE = new URLSearchParams(location.search).get('sample') || 'escape_5_dobleces';
 const MATERIAL = new URLSearchParams(location.search).get('material') || 'aisi409';
+// ?preset=ruta.json: tb-preset/1 (STEP de la pieza + herramental importado tb-tooling/1 + mandril).
+const PRESET = new URLSearchParams(location.search).get('preset');
 const QUALITY = new URLSearchParams(location.search).get('quality') === 'medium' ? 'medium' : 'high';
 const $ = (id) => document.getElementById(id);
 const demo = { t: 0, playing: false };
@@ -21,11 +24,23 @@ const CAMS = [['iso', 'Isométrica'], ['top', 'Superior'], ['front', 'Frontal'],
 const GROUPS = [['machine', 'Máquina'], ['bendDie', 'Dado'], ['clampDie', 'Mordaza'], ['pressureDie', 'Dado de presión'], ['wiperDie', 'Limpiador'], ['mandrel', 'Mandril'], ['collet', 'Boquilla'], ['tube', 'Tubo'], ['floor', 'Piso']];
 
 async function init() {
-  const text = await (await fetch(`samples/${SAMPLE}.stp`)).text();
-  const tube = importStepTube(text, { fileName: `${SAMPLE}.stp` });
-  const lra = lraFromTube(tube, { front: 'A' });
-  const material = getMaterial(MATERIAL);
-  const options = { seamAngle: 0 };
+  let tube, lra, material, options, tooling = null;
+  if (PRESET) {
+    const res = await fetch(PRESET);
+    if (!res.ok) throw new Error(`No se pudo leer el preajuste ${PRESET} (${res.status})`);
+    const preset = parsePreset(await res.text());
+    tooling = preset.tooling;
+    tube = importStepTube(preset.step, { fileName: preset.fileName });
+    lra = lraFromTube(tube, { front: preset.front });
+    material = getMaterial(preset.materialId || MATERIAL);
+    options = { seamAngle: 0, ...(tooling ? { tooling: toolingPlanOptions(tooling) } : {}), ...(preset.options.mandrel ? { mandrel: preset.options.mandrel } : {}) };
+  } else {
+    const text = await (await fetch(`samples/${SAMPLE}.stp`)).text();
+    tube = importStepTube(text, { fileName: `${SAMPLE}.stp` });
+    lra = lraFromTube(tube, { front: 'A' });
+    material = getMaterial(MATERIAL);
+    options = { seamAngle: 0 };
+  }
   const plan = planProcess({ tube, lra, material, options });
   const analysis = analyzeBends({ tube, lra, plan, material, options });
   const sampler = makeFieldSampler({ tube, lra, plan, analysis, material, options });
@@ -33,7 +48,7 @@ async function init() {
   const kin = buildKinematics({ lra, plan, OD });
 
   const viewer = await createViewer($('view'), { quality: QUALITY });
-  viewer.setup({ OD, plan, material });
+  viewer.setup({ OD, plan, material, tooling });
   const sampleVertex = (s, phi) => {
     const f = sampler.at(s, phi);
     const t0 = f.t0;
@@ -42,7 +57,7 @@ async function init() {
   let s = buildStations(plan, OD);
   let poses = new Float32Array(16 * s.length), formed = new Float32Array(s.length);
   viewer.buildTube({ s, ringSegments: 48, seamAngle: 0, sampleVertex });
-  Object.assign(demo, { viewer, kin, plan, tube, lra, analysis, sampler, stations: s });
+  Object.assign(demo, { viewer, kin, plan, tube, lra, analysis, sampler, stations: s, tooling });
 
   const slider = $('time');
   slider.max = String(kin.duration);

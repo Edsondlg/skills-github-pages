@@ -9,8 +9,12 @@ import { sweepSection, groovedBlockEdges, mesh, cylX } from './shapes.js';
 const DEG = Math.PI / 180;
 const num = (v, d) => (Number.isFinite(v) && v > 0 ? v : d);
 
-/** Normalises the plan into a head layout with every dimension the scene needs. */
-export function computeHeadLayout(OD, plan) {
+/**
+ * Normalises the plan into a head layout with every dimension the scene needs. With imported `tooling`
+ * (parsed tb-tooling/1) the clamp and pressure die open by the tooling's own gaps (dims.clampOpen /
+ * dims.pressureDieOpen), so the clamp housing and the pressure-die cover sit clear of the open tools.
+ */
+export function computeHeadLayout(OD, plan, tooling = null) {
   const stacks = (plan?.stacks?.length ? plan.stacks : [{ level: 0, clr: 2 * OD, yOffset: 0.75 * OD }]);
   const levels = stacks.map((st, i) => {
     const bd = st.bendDie || {};
@@ -36,7 +40,8 @@ export function computeHeadLayout(OD, plan) {
   const minClear = Math.min(...levels.map((l) => l.clr - l.gR));
   const rSp = Math.max(6, Math.min(0.35 * OD + 10, 0.6 * minClear));
   const clampGap = 0.4, pdGap = 0.4;
-  const clampStroke = 0.6 * OD;
+  const clampStroke = tooling?.dims?.clampOpen > 0 ? tooling.dims.clampOpen : 0.6 * OD;
+  const pdOpenStroke = tooling?.dims?.pressureDieOpen > 0 ? tooling.dims.pressureDieOpen : 0.4 * OD;
   const zClampBack = Math.max(...levels.map((l) => l.clr + clampGap + l.clamp.w));
   const clampLenMax = Math.max(...levels.map((l) => l.clamp.len));
   const pdZ0 = Math.max(...levels.map((l) => l.clr + pdGap + l.pd.w));
@@ -44,7 +49,7 @@ export function computeHeadLayout(OD, plan) {
   const Rd = Rmax * 1.1 + 12;
   return {
     OD, levels, yLo, yHi, Rmax, clrMax, rSp, clampGap, pdGap, clampStroke, zClampBack, clampLenMax, pdZ0, pdLenMax,
-    Rd, armT: 0.2 * OD + 12, topT: 0.22 * OD + 10, pdOpenStroke: 0.4 * OD,
+    Rd, armT: 0.2 * OD + 12, topT: 0.22 * OD + 10, pdOpenStroke,
     clampHousingZ0: zClampBack + 12 + clampStroke + 6, clampHousingT: 0.8 * OD + 40,
   };
 }
@@ -114,10 +119,32 @@ function slicePositions(x0, x1, dense = false) {
   return xs;
 }
 
+// Imported (tb-tooling/1) part → BufferGeometry in head-local coordinates: the machine frame has the tube
+// axis on X and the die axis at z = −dieClr; head local has the die axis on Y and the tube axis at
+// (y = yc, z = clr). UVs for the machined texture: polar about the die axis for parts that turn with the
+// die, planar (x, y) for the slides.
+function importedGeometry(part, yc, clr, polar) {
+  const n = part.positions.length / 3;
+  const pos = new Float32Array(part.positions.length), uv = new Float32Array(2 * n);
+  for (let i = 0; i < n; i++) {
+    const x = part.positions[3 * i], y = part.positions[3 * i + 1] + yc, z = part.positions[3 * i + 2] + clr;
+    pos[3 * i] = x; pos[3 * i + 1] = y; pos[3 * i + 2] = z;
+    if (polar) { uv[2 * i] = Math.atan2(z, x) / (2 * Math.PI); uv[2 * i + 1] = Math.hypot(x, z) / 200 + y / 400; }
+    else { uv[2 * i] = x / 300; uv[2 * i + 1] = y / 150 + z / 300; }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(part.indices, 1));
+  g.computeVertexNormals();
+  g.computeBoundingSphere();
+  return g;
+}
+
 /**
  * Builds the tooling. Returns groups to insert into the head (built by machine.js) and the world mandrel.
  */
-export function buildTools({ OD, plan, layout: L, materials: M }) {
+export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }) {
   const vis = { bendDie: [], clampDie: [], pressureDie: [], wiperDie: [], mandrel: [], machine: [] };
   const add = (parent, m, group) => { parent.add(m); vis[group].push(m); return m; };
 
@@ -129,8 +156,25 @@ export function buildTools({ OD, plan, layout: L, materials: M }) {
   pdOpen.add(pdTravel);
   const staticTools = new THREE.Group(); staticTools.name = 'staticTools';
 
+  // ---- Imported tooling: replaces the procedural tools of its stack level (the plan has one level) ----
+  const impLevel = tooling ? L.levels.reduce((a, b) => (Math.abs(b.clr - tooling.dims.dieClr) < Math.abs(a.clr - tooling.dims.dieClr) ? b : a)) : null;
+  if (tooling) {
+    const where = {
+      bendDie: [dieGroup, 'bendDie', M.toolSteel, true], clampInsert: [dieGroup, 'bendDie', M.toolSteel, true],
+      clampDie: [clampMoving, 'clampDie', M.toolSteel, false], pressureDie: [pdTravel, 'pressureDie', M.toolSteel, false],
+      wiperDie: [staticTools, 'wiperDie', M.toolSteel, false], wiperHolder: [staticTools, 'wiperDie', M.toolBlack, false],
+      other: [staticTools, 'machine', M.toolBlack, false],
+    };
+    for (const p of tooling.parts) {
+      if (!p.indices.length) continue;
+      const [parent, group, mat, polar] = where[p.role] || where.other;
+      add(parent, mesh(importedGeometry(p, impLevel.yc, impLevel.clr, polar), mat, { name: `imported_${p.role}${p.index}` }), group);
+    }
+  }
+
   // ---- Bend dies, clamp inserts (rotate with the die) ----
   for (const l of L.levels) {
+    if (l === impLevel) continue;
     add(dieGroup, mesh(bendDieGeometry(l, L.rSp), M.toolSteel, { name: `bendDie${l.level}` }), 'bendDie');
     const zc = l.clr, depth = Math.min(0.75 * OD, l.clr - L.rSp - 4);
     const ins = sweepSection(
@@ -190,7 +234,7 @@ export function buildTools({ OD, plan, layout: L, materials: M }) {
     b.translate(boltR * Math.cos(a), L.yHi + 2, boltR * Math.sin(a));
     bolts.push(b);
   }
-  if (boltR + 0.08 * OD + 3 < topLevel.clr - topLevel.gR - 2) add(dieGroup, mesh(mergeGeometries(bolts), M.toolBlack, { name: 'dieBolts' }), 'bendDie');
+  if (!tooling && boltR + 0.08 * OD + 3 < topLevel.clr - topLevel.gR - 2) add(dieGroup, mesh(mergeGeometries(bolts), M.toolBlack, { name: 'dieBolts' }), 'bendDie');
 
   // Clamp backing plate + piston rod (move with the clamp, rod stretches to the clamp housing).
   const cl = L.clampLenMax;
