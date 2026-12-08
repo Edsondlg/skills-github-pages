@@ -273,13 +273,14 @@ export async function createViewer(container, { quality = 'high' } = {}) {
   // ── public API ──
   const api = {
     renderer, scene, camera, controls, materials: M,
-    setup({ OD: od, plan, material }) {
+    /** `tooling`: parsed tb-tooling/1 (js/tooling.js) whose meshes replace the procedural tools. */
+    setup({ OD: od, plan, material, tooling = null }) {
       OD = od;
       if (machine) { world.remove(machine.group); }
       if (tools) { world.remove(tools.mandrel); }
-      layout = computeHeadLayout(OD, plan);
+      layout = computeHeadLayout(OD, plan, tooling);
       machine = buildMachine({ OD, plan, layout, materials: M });
-      tools = buildTools({ OD, plan, layout, materials: M });
+      tools = buildTools({ OD, plan, layout, materials: M, tooling });
       machine.mountTools(tools);
       world.add(machine.group, tools.mandrel);
       applyTubeTint(M, material);
