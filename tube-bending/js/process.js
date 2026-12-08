@@ -62,7 +62,8 @@ function partWallProfile(tube, front, options, warnings, assumptions) {
  *            mandrelClearance (mm),
  *            tooling: imported tooling dims (tb-tooling/1 `dims` + name) → one die stack with the user's
  *                     die CLR, clamp, pressure die and wiper instead of the generated ones,
- *            mandrel: { type: 'none'|'plug'|'ball', balls, diameter, pitch? } → user's mandrel }
+ *            mandrel: { type: 'none'|'plug'|'ball', balls, diameter, pitch? } → user's mandrel,
+ *            colletPdClearance: false → the collet may enter the pressure-die zone (relieved collet) }
  */
 export function planProcess({ tube, lra, material, machine, options = {} }) {
   if (!lra?.bends?.length) throw new Error('La pieza no tiene dobleces: no hay proceso de doblado que planear');
@@ -157,7 +158,37 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // Tail scrap: at the last bend the collet must grip gripLength of material and keep a safety gap
   // of max(OD, 20 mm) to the tangent point (collet nose clear of bend die / wiper tip).
   const colletSafety = Math.max(OD, 20);
-  const tailNeeded = collet.gripLength + colletSafety;
+  let tailNeeded = collet.gripLength + colletSafety;
+  // The collet nose (it engulfs the last gripLength mm of tube) cannot enter the pressure-die zone
+  // (the pressure die presses the side of the tube right where the nose would pass): at every bend the
+  // material from the tangent to the rear end must cover the pressure die + grip + 10 mm. Machines
+  // whose collet has a relief for the pressure die can switch this off (options.colletPdClearance).
+  const pdLenOf = (i) => {
+    if (tooling?.pressureDieLength > 0) return Number(tooling.pressureDieLength);
+    const g = groups[stackOf[i]];
+    return info[i].dieClr * Math.max(...g.bends.map((j) => info[j].angleLoad)) * DEG + 2 * OD; // = stack rule below
+  };
+  let pdBind = null;
+  {
+    let rest = tailL;
+    for (let i = nb - 1; i >= 0; i--) {
+      rest += info[i].dieClr * info[i].angleLoad * DEG;        // arc of bend i (on the die)
+      const need = pdLenOf(i) + collet.gripLength + 10;
+      if (need - rest > (pdBind?.short ?? 0)) pdBind = { bend: i, short: need - rest, rest, pd: pdLenOf(i) };
+      if (i > 0) rest += feedL[i];
+    }
+  }
+  if (pdBind && opts.colletPdClearance !== false) {
+    tailNeeded = Math.max(tailNeeded, tailL + pdBind.short);
+    assumptions.push(`Cola de ${f1(pdBind.short)} mm agregada (scrap) para que la boquilla no entre en la zona del dado de presión de ${f1(pdBind.pd)} mm en el doblez ${pdBind.bend + 1}`);
+    // A shorter pressure die is only an option if it still covers the wrapped arc plus 1·OD.
+    const pdMax = pdBind.rest - collet.gripLength - 10;
+    const pdMin = info[pdBind.bend].dieClr * info[pdBind.bend].angleLoad * DEG + OD;
+    const alt = pdMax >= pdMin ? `use un dado de presión de ≤ ${f1(pdMax)} mm, una boquilla con alivio o doble desde ambos extremos` : 'use una boquilla con alivio para el dado de presión o doble desde ambos extremos (dos montajes)';
+    warnings.push(`La boquilla chocaría con el dado de presión (${f1(pdBind.pd)} mm) en el doblez ${pdBind.bend + 1}: se agregan ${f1(pdBind.short)} mm de cola (scrap). Para evitarlo ${alt}`);
+  } else if (pdBind) {
+    warnings.push(`La boquilla entra en la zona del dado de presión (${f1(pdBind.pd)} mm) en el doblez ${pdBind.bend + 1}: requiere boquilla con alivio`);
+  }
   const tailScrap = tailL >= tailNeeded ? 0 : tailNeeded - tailL;
   assumptions.push(`Mordaza: si la recta frontal es menor que la mordaza se agrega material de sujeción al frente (se recorta después); boquilla: sujeción ${f1(collet.gripLength)} mm + ${f1(colletSafety)} mm de holgura al punto de tangencia`);
 
@@ -349,8 +380,13 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     phases.push({ type, bend, start: time, duration, label, params });
     time += duration;
   };
-  add('load', -1, mach.loadTime, 'Carga del tubo');
+  // Collision-free order (checked against real tooling): after a bend the clamp and pressure die open
+  // and the formed part is fed forward with the die still at its load angle — the clamp section of
+  // the die then lies clear of the part — and only then the die returns under the new straight. The
+  // last return waits until the part has been unloaded.
+  add('load', -1, mach.loadTime, 'Carga del tubo (entra por el eje sobre el mandril)');
   let level = 0;
+  const addReturn = (j) => add('return', j, bends[j].angleLoad / mach.returnSpeed, `Retorno del dado (doblez ${j + 1})`, { angle: bends[j].angleLoad });
   lra.bends.forEach((b, i) => {
     const pb = bends[i];
     if (pb.stack !== level) {
@@ -359,15 +395,16 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     }
     const distance = layoutBends[i].s0 - (i === 0 ? 0 : layoutBends[i - 1].s1);
     add('feed', i, distance / mach.feedSpeed + FEED_SETTLE, `Avance ${f1(distance)} mm`, { distance });
+    if (i > 0) addReturn(i - 1);
     if (b.R !== 0) add('rotate', i, Math.abs(b.R) / mach.rotSpeed + ROTATE_SETTLE, `Giro ${signed(b.R)}°`, { angle: b.R });
     add('clamp', i, mach.clampTime, 'Cierre de mordaza y dado de presión');
     add('bend', i, pb.angleLoad / pb.bendSpeed, `Doblez ${i + 1}: ${f1(pb.angleLoad)}° (carga)`,
       { angleLoad: pb.angleLoad, clr: pb.clrDie, boostPct: pb.boostPct });
     if (mandrel.type !== 'none') add('mandrelRetract', i, MANDREL_RETRACT_TIME, `Retracción del mandril ${f1(mandrel.retract)} mm`, { distance: mandrel.retract });
     add('release', i, mach.releaseTime, `Liberación: recuperación elástica a ${f1(b.A)}°`, { angleLoad: pb.angleLoad, angleFinal: b.A });
-    add('return', i, pb.angleLoad / mach.returnSpeed, 'Retorno del dado', { angle: pb.angleLoad });
   });
-  add('unload', -1, mach.unloadTime, 'Descarga de la pieza');
+  add('unload', -1, mach.unloadTime, 'Descarga: la pieza sale de las ranuras y se retira (mandril extraído)');
+  addReturn(nb - 1);
   const totalTime = phases.reduce((a, ph) => a + ph.duration, 0);
 
   return {

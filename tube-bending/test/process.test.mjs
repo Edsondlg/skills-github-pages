@@ -42,7 +42,16 @@ for (const { name, tube } of fixtures) {
     near(feeds.reduce((a, f) => a + f.params.distance, 0) + arcs + layout.tailLength + layout.tailScrap, layout.cutLength, 1e-9, 'cut');
     // phases ordered, starts cumulative, total = Σ durations
     const ph = sequence.phases;
-    assert.equal(ph[0].type, 'load'); assert.equal(ph[ph.length - 1].type, 'unload');
+    assert.equal(ph[0].type, 'load');
+    // collision-free order: the next feed happens with the die still at its load angle, then the die
+    // returns; the last return waits for the unload
+    assert.equal(ph[ph.length - 2].type, 'unload'); assert.equal(ph[ph.length - 1].type, 'return');
+    assert.equal(ph[ph.length - 1].bend, lra.bends.length - 1);
+    const at = (type, bend) => ph.findIndex((p) => p.type === type && p.bend === bend);
+    for (let i = 1; i < lra.bends.length; i++) {
+      assert.ok(at('release', i - 1) < at('feed', i) && at('feed', i) < at('return', i - 1) && at('return', i - 1) < at('clamp', i), `order around bend ${i}`);
+      if (lra.bends[i].R !== 0) assert.ok(at('return', i - 1) < at('rotate', i));
+    }
     let t = 0;
     for (const p of ph) { near(p.start, t, 1e-9, 'start'); assert.ok(p.duration >= 0); t += p.duration; assert.equal(typeof p.label, 'string'); }
     near(sequence.totalTime, t, 1e-9);
@@ -128,7 +137,16 @@ test('scrap: short first straight adds front scrap = clamp length − L0; short 
   near(plan.layout.frontScrap, Lc - plan.bends[0].feedLength, 1e-9);
   assert.equal(plan.bends[0].clampOK, false); assert.equal(plan.bends[1].clampOK, true);
   assert.ok(plan.bends[0].notes.some((n) => n.includes('Recta corta para mordaza')));
-  near(plan.layout.tailScrap, plan.collet.gripLength + Math.max(25.4, 20) - plan.layout.tailLength, 1e-9);
+  // grip + safety rule alone (collet with a pressure-die relief)
+  const relieved = planProcess({ tube, lra, material, options: { colletPdClearance: false } });
+  near(relieved.layout.tailScrap, relieved.collet.gripLength + Math.max(25.4, 20) - relieved.layout.tailLength, 1e-9);
+  assert.ok(relieved.warnings.some((w) => w.includes('boquilla con alivio')));
+  // default: the collet must stay out of the pressure-die zone at the last bend
+  const pd = plan.stacks[plan.bends[1].stack].pressureDie.length;
+  const L = plan.layout, arc1 = L.bends[1].s1 - L.bends[1].s0;
+  near(L.cutLength - L.bends[1].s0, pd + plan.collet.gripLength + 10, 1e-6, 'tangent → rear end = PD + grip + 10');
+  assert.ok(Math.abs(L.cutLength - L.bends[1].s0 - (arc1 + L.tailLength + L.tailScrap)) < 1e-9);
+  assert.ok(plan.warnings.some((w) => w.includes('chocaría con el dado de presión')));
   near(plan.layout.wallAt(0), 1.2, 1e-12);
 });
 
@@ -170,7 +188,7 @@ for (const { name, tube } of fixtures) {
       const kin = buildKinematics({ lra, plan, OD: tube.OD });
       const ph = plan.sequence.phases;
       const tEnd = ph.filter((p) => p.type === 'return').pop();
-      near(tEnd.start + tEnd.duration, plan.sequence.totalTime - ph[ph.length - 1].duration, 1e-9);
+      assert.equal(ph[ph.length - 2].type, 'unload'); // the part is measured after the unload (rigid move)
       const relaxed = { ...lra, tail: plan.layout.tailLength, bends: lra.bends.map((b, i) => ({ ...b, L: plan.bends[i].feedLength, clr: plan.bends[i].clrAfter })) };
       const total = lraLength(relaxed);
       near(total, plan.layout.cutLength - plan.layout.frontScrap - plan.layout.tailScrap, 1e-6);

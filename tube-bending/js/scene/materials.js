@@ -276,6 +276,12 @@ export function createMaterials(renderer) {
     toolChrome: new THREE.MeshStandardMaterial({ color: 0xeceef0, metalness: 1.0, roughness: 0.08 }),
     toolBlack: new THREE.MeshPhysicalMaterial({ color: 0x1c1d20, metalness: 0.75, roughness: 0.8, roughnessMap: machined.roughnessMap, anisotropy: 0.4 }),
     toolSerrated: new THREE.MeshStandardMaterial({ color: 0x3a3f47, metalness: 0.9, roughness: 0.6 }),
+    // Wiper die: aluminium bronze (the usual wiper material, softer than the tube so it does not mark it),
+    // machined finish.
+    wiperBronze: new THREE.MeshPhysicalMaterial({
+      color: 0xc0904f, metalness: 1.0, roughness: 0.42, roughnessMap: machined.roughnessMap, anisotropy: 0.5,
+      envMapIntensity: 1.15,
+    }),
     // Mandrel
     mandrelChrome: new THREE.MeshStandardMaterial({ color: 0xf4f5f7, metalness: 1.0, roughness: 0.04, envMapIntensity: 1.3 }),
     mandrelBronze: new THREE.MeshStandardMaterial({ color: 0xb08d57, metalness: 0.95, roughness: 0.3 }),
@@ -283,7 +289,7 @@ export function createMaterials(renderer) {
     marker: new THREE.MeshBasicMaterial({ color: 0x00b4ff, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide }),
     markerRing: new THREE.MeshBasicMaterial({ color: 0x00b4ff, transparent: true, opacity: 0.9 }),
   };
-  m.clippable = [m.toolSteel, m.toolChrome, m.toolBlack, m.toolSerrated, m.tubeOuter, m.tubeInner, m.tubeColor, m.tubeColorInner];
+  m.clippable = [m.toolSteel, m.toolChrome, m.toolBlack, m.toolSerrated, m.wiperBronze, m.tubeOuter, m.tubeInner, m.tubeColor, m.tubeColorInner];
   return m;
 }
 

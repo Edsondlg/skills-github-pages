@@ -13,7 +13,14 @@ import {
   DEG, mat4Identity, mat4Copy, mat4Multiply, mat4Translation, mat4RotationX, mat4InvertRigid, mat4DieRotation,
 } from './geometry.js';
 
-const LOAD_HEIGHT = 200; // mm, loadOffsetY at the start of `load` / end of `unload`
+// Load: the tube slides in along the machine axis over the mandrel (no tool is crossed: every groove
+// is coaxial with it). Unload: the finished part first moves away from the die (+Z) to leave the die
+// and wiper half-grooves, with the mandrel already extracted, and is then lifted (+Y).
+export const LOAD_AXIAL = 300;   // mm the tube travels along +X during `load`
+const LOAD_HEIGHT = 200;         // mm, loadOffsetY at the end of `unload`
+const UNLOAD_BACKOFF = 0.15;     // fraction of `unload`: collet opens and backs off the tube end
+const UNLOAD_SPLIT = 0.45;       // end of the move away from the die (then the part is lifted)
+export const unloadClearance = (od) => od / 2 + 5; // mm along +Z: clears the half-grooves
 const smoothstep = (p) => p * p * (3 - 2 * p);
 const WRAP_EPS = 1e-6;   // mm
 
@@ -38,6 +45,8 @@ export function buildKinematics({ lra, plan, OD }) {
   }
 
   const duration = plan.sequence.totalTime ?? phases.reduce((m, ph) => Math.max(m, ph.start + ph.duration), 0);
+  // The collet releases the tube and backs off its grip length (+10 mm) before the part is unloaded.
+  const colletBackoff = (plan.collet?.gripLength ?? 1.5 * OD) + 10;
 
   // ─── op description of phase k at eased progress e ───
   // Returns null (no tube motion), { uniform: U } or { bend: j, ahead, theta, rho } (behind = T(ρθ) for
@@ -122,16 +131,25 @@ export function buildKinematics({ lra, plan, OD }) {
     if (firstStack && (firstBend < 0 || phases.indexOf(firstStack) < firstBend)) level = firstStack.params.fromLevel;
     return {
       dieAngle: 0, clampOpen: 1, pressureDieOpen: 1, pressureDieTravel: 0, mandrelOffset: 0,
-      carriageX: -cutLength, colletRotation: 0, headY: stackY(level), activeStack: level,
-      loadOffsetY: phases[0].type === 'load' ? LOAD_HEIGHT : 0,
+      carriageX: -cutLength - (phases[0].type === 'load' ? LOAD_AXIAL : 0), colletRotation: 0, headY: stackY(level), activeStack: level,
+      loadOffsetX: phases[0].type === 'load' ? -LOAD_AXIAL : 0, loadOffsetY: 0, loadOffsetZ: 0, mandrelOut: false,
     };
   }
   function applyState(st0, ph, e) {
     const st = { ...st0 };
     const p = ph.params || {};
     switch (ph.type) {
-      case 'load': st.loadOffsetY = LOAD_HEIGHT * (1 - e); break;
-      case 'unload': st.loadOffsetY = LOAD_HEIGHT * e; break;
+      case 'load': st.loadOffsetX = -LOAD_AXIAL * (1 - e) + 0; st.carriageX = st0.carriageX + LOAD_AXIAL * e; break;
+      case 'unload': {
+        const c = Math.min(1, e / UNLOAD_BACKOFF);
+        const a = Math.min(1, Math.max(0, (e - UNLOAD_BACKOFF) / (UNLOAD_SPLIT - UNLOAD_BACKOFF)));
+        const b = Math.max(0, (e - UNLOAD_SPLIT) / (1 - UNLOAD_SPLIT));
+        st.carriageX = st0.carriageX - colletBackoff * c;
+        st.loadOffsetZ = unloadClearance(OD) * a;
+        st.loadOffsetY = LOAD_HEIGHT * b;
+        st.mandrelOut = true;
+        break;
+      }
       case 'stackChange': {
         const y0 = stackY(p.fromLevel), y1 = stackY(p.toLevel);
         st.headY = y0 + (y1 - y0) * e;
@@ -216,7 +234,7 @@ export function buildKinematics({ lra, plan, OD }) {
     const e = smoothstep(p);
     const st = applyState(stateCache[k], phases[k], e);
     const op = phaseOp(k, e, zs);
-    mat4Translation(0, st.loadOffsetY, 0, Ymat);
+    mat4Translation(st.loadOffsetX || 0, st.loadOffsetY || 0, st.loadOffsetZ || 0, Ymat);
     const ja = op && !op.uniform ? 2 * op.bend + 1 : -1;
     for (let i = 0; i < nz; i++) {
       const z = zs[i];

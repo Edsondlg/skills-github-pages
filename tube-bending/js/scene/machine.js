@@ -190,7 +190,7 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
   const ccCap = chamferBoxAt(cl / 2 - ccR * 1.15, cl / 2 + ccR * 1.15, ccY - ccR * 1.15, ccY + ccR * 1.15, armZ1 + ccL, armZ1 + ccL + 18, 3);
   add(swing, mesh(ccCap, M.blackMachined, { name: 'clampCylinderCap' }));
   const washer = new THREE.CylinderGeometry(L.rSp * 1.65, L.rSp * 1.65, L.topT + 2, 40);
-  washer.translate(0, L.yHi + (L.topT + 2) / 2, 0);
+  washer.translate(0, L.yHi + 0.5 + (L.topT + 2) / 2, 0); // 0.5 mm above the die stack (no coplanar faces)
   add(swing, mesh(washer, M.steel, { name: 'topWasher' }));
 
   // ── bed (static) ──
@@ -342,9 +342,9 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
     head.position.set(0, hp.y, hp.z);
     carriage.position.set(Number.isFinite(st.carriageX) ? st.carriageX : -cutLength, 0, 0);
     rot.rotation.x = (st.colletRotation || 0) * DEG;
-    // During `load` the tube is lowered into the machine: the collet nose rides up with it.
-    const lift = Math.max(0, st.loadOffsetY || 0);
-    nose.position.set(0, lift * Math.cos(rot.rotation.x), -lift * Math.sin(rot.rotation.x));
+    // The tube is loaded along the axis and the collet backs off before the part is unloaded, so the
+    // collet nose stays on the machine axis.
+    nose.position.set(0, 0, 0);
     const travel = st.pressureDieTravel || 0;
     boostRod.scale.x = Math.max(1, lugX + travel - cylX1);
     return hp;

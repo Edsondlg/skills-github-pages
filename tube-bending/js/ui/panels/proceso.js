@@ -137,6 +137,11 @@ export function mount(el, ctx) {
   lube.addEventListener('change', () => act('setOption', 'lubrication', lube.value === 'normal' ? null : lube.value));
   const ovLim = numInput('proceso-ovality-limit', { step: '0.5', min: '0.5', max: '30', placeholder: String(LIMITS.ovalityLimitPct) }, { min: 0.5, max: 30 },
     (v) => act('setOption', 'ovalityLimitPct', v));
+  // Collet vs pressure die: a standard collet cannot enter the pressure-die zone (the planner adds tail
+  // scrap); a relieved collet can.
+  const collet = h('select', { id: 'proceso-collet', class: 'pp-select pp-select-sm' },
+    h('option', { value: 'std' }, 'Estándar'), h('option', { value: 'relief' }, 'Con alivio'));
+  collet.addEventListener('change', () => act('setOption', 'colletPdClearance', collet.value === 'relief' ? false : null));
   const field = (forId, label, unit, ...ctrl) => h('div', { class: 'pp-field' },
     h('label', { for: forId }, label, unit ? h('span', { class: 'pnl-muted' }, ` ${unit}`) : null), h('div', { class: 'pp-ctrl' }, ctrl));
   const optCard = h('section', { class: 'pnl-card' },
@@ -146,7 +151,8 @@ export function mount(el, ctx) {
       field('proceso-mandrel-clearance', 'Holgura del mandril', 'mm diam.', clearance),
       field('proceso-springback-factor', 'Factor de springback', '× modelo', sbFactor),
       field('proceso-lubrication', 'Lubricación', '', lube),
-      field('proceso-ovality-limit', 'Límite de ovalidad', '%', ovLim)));
+      field('proceso-ovality-limit', 'Límite de ovalidad', '%', ovLim),
+      field('proceso-collet', 'Boquilla vs dado de presión', '', collet)));
 
   // ── Herramental y mandril ─────────────────────────────────────────────────────────────────
   const toolSrc = h('p', { class: 'pp-tool-src', id: 'proc-tooling-source' });
@@ -294,6 +300,7 @@ export function mount(el, ctx) {
     syncValue(sbFactor, o.springbackFactor ?? null);
     if (document.activeElement !== lube) lube.value = o.lubrication ?? 'normal';
     syncValue(ovLim, o.ovalityLimitPct ?? null);
+    if (document.activeElement !== collet) collet.value = o.colletPdClearance === false ? 'relief' : 'std';
   }
 
   function renderTooling() {

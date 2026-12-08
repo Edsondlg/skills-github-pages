@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { lraFromTube, centerlineFromLRA, bendExtradosAngles, lraLength, vDist, vDot, vSub, vNormalize, DEG } from '../js/geometry.js';
-import { buildKinematics } from '../js/kinematics.js';
+import { buildKinematics, LOAD_AXIAL, unloadClearance } from '../js/kinematics.js';
 import { loadFixtures, properRigidRms, planFromLRA, phaseEnd, phaseAt } from './helpers/geometry-helpers.mjs';
 
 const fixtures = loadFixtures();
@@ -48,9 +48,13 @@ test('stateAt: load/unload, phase-end exactness and tool state bookkeeping', () 
   const { cutLength } = plan.layout;
   assert.equal(kin.duration, plan.sequence.totalTime);
   const s0 = kin.stateAt(0);
-  assert.equal(s0.phase, 'load'); assert.equal(s0.loadOffsetY, 200); assert.equal(s0.carriageX, -cutLength);
+  // load: the tube slides in along the axis (over the mandrel), the collet with it
+  assert.equal(s0.phase, 'load'); assert.equal(s0.loadOffsetX, -LOAD_AXIAL); assert.equal(s0.loadOffsetY, 0);
+  assert.equal(s0.carriageX, -cutLength - LOAD_AXIAL);
+  const P0 = kin.centerlineAt(0, Float64Array.from([0, cutLength]));
+  assert.ok(Math.abs(P0[0][0] + LOAD_AXIAL) < 1e-9 && Math.abs(P0[0][1]) < 1e-9 && Math.abs(P0[0][2]) < 1e-9, 'front end on the axis, behind the tangent');
   const afterLoad = kin.stateAt(phaseEnd(plan, 'load'));
-  assert.equal(afterLoad.loadOffsetY, 0);
+  assert.equal(afterLoad.loadOffsetX, 0); assert.equal(afterLoad.carriageX, -cutLength);
   // end of bend 0: die at angleLoad, carriage pulled by clr·θ after the feed
   const b0 = kin.stateAt(phaseEnd(plan, 'bend', 0));
   assert.equal(b0.dieAngle, 90);
@@ -64,7 +68,11 @@ test('stateAt: load/unload, phase-end exactness and tool state bookkeeping', () 
   const ret = kin.stateAt(phaseEnd(plan, 'return', 0));
   assert.equal(ret.dieAngle, 0); assert.equal(ret.pressureDieTravel, 0); assert.equal(ret.mandrelOffset, 0);
   const end = kin.stateAt(kin.duration + 5);
-  assert.equal(end.colletRotation, 45); assert.equal(end.loadOffsetY, 200);
+  // unload: away from the die (+Z) first, mandrel extracted, then up
+  assert.equal(end.colletRotation, 45); assert.equal(end.loadOffsetY, 200); assert.equal(end.mandrelOut, true);
+  assert.ok(Math.abs(end.loadOffsetZ - unloadClearance(25)) < 1e-9);
+  const u1 = kin.stateAt(phaseAt(plan, 'unload', -1, 0.3));
+  assert.ok(u1.loadOffsetZ > 0 && u1.loadOffsetY === 0, 'moves away from the die before lifting');
   // second bend uses the other stack
   assert.equal(end.activeStack, 1); assert.equal(end.headY, -plan.stacks[1].yOffset);
   assert.equal(s0.headY, -plan.stacks[0].yOffset);

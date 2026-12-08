@@ -38,10 +38,15 @@ export function computeHeadLayout(OD, plan, tooling = null) {
   const Rmax = Math.max(...levels.map((l) => Math.max(l.outerR, l.clr + l.gR * 0.2)));
   const clrMax = Math.max(...levels.map((l) => l.clr));
   const minClear = Math.min(...levels.map((l) => l.clr - l.gR));
-  const rSp = Math.max(6, Math.min(0.35 * OD + 10, 0.6 * minClear));
+  // Spindle radius; with imported tooling it must fit the die's own bore (dims.dieBoreR).
+  const bore = tooling ? (tooling.dims?.dieBoreR > 0 ? tooling.dims.dieBoreR : 0.25 * clrMax) : Infinity;
+  const rSp = Math.max(6, Math.min(0.35 * OD + 10, 0.6 * minClear, bore - 0.5));
   const clampGap = 0.4, pdGap = 0.4;
-  const clampStroke = tooling?.dims?.clampOpen > 0 ? tooling.dims.clampOpen : 0.6 * OD;
-  const pdOpenStroke = tooling?.dims?.pressureDieOpen > 0 ? tooling.dims.pressureDieOpen : 0.4 * OD;
+  // Opening strokes: at least what unloading needs — the part moves OD/2 + 5 mm away from the die
+  // (kinematics `unload`) and must still clear the open clamp and pressure die: 1.5·OD + 10 mm.
+  const unloadStroke = 1.5 * OD + 10;
+  const clampStroke = Math.max(tooling?.dims?.clampOpen > 0 ? tooling.dims.clampOpen : 0.6 * OD, unloadStroke);
+  const pdOpenStroke = Math.max(tooling?.dims?.pressureDieOpen > 0 ? tooling.dims.pressureDieOpen : 0.4 * OD, unloadStroke);
   const zClampBack = Math.max(...levels.map((l) => l.clr + clampGap + l.clamp.w));
   const clampLenMax = Math.max(...levels.map((l) => l.clamp.len));
   const pdZ0 = Math.max(...levels.map((l) => l.clr + pdGap + l.pd.w));
@@ -162,7 +167,7 @@ export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }
     const where = {
       bendDie: [dieGroup, 'bendDie', M.toolSteel, true], clampInsert: [dieGroup, 'bendDie', M.toolSteel, true],
       clampDie: [clampMoving, 'clampDie', M.toolSteel, false], pressureDie: [pdTravel, 'pressureDie', M.toolSteel, false],
-      wiperDie: [staticTools, 'wiperDie', M.toolSteel, false], wiperHolder: [staticTools, 'wiperDie', M.toolBlack, false],
+      wiperDie: [staticTools, 'wiperDie', M.wiperBronze, false], wiperHolder: [staticTools, 'wiperDie', M.toolBlack, false],
       other: [staticTools, 'machine', M.toolBlack, false],
     };
     for (const p of tooling.parts) {
@@ -204,7 +209,7 @@ export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }
       const p = wg.attributes.position, tr = Math.tan(l.wiper.rake * DEG);
       for (let i = 0; i < p.count; i++) { const x = p.getX(i); if (x < 0) p.setZ(i, p.getZ(i) - (-x) * tr); }
       wg.computeVertexNormals();
-      add(staticTools, mesh(wg, M.toolSteel, { name: `wiperDie${l.level}` }), 'wiperDie');
+      add(staticTools, mesh(wg, M.wiperBronze, { name: `wiperDie${l.level}` }), 'wiperDie');
       // Wiper holder (black), carved clear of the die rim.
       const hz1 = z0 - l.wiper.len * tr - 0.5, hz0 = hz1 - (0.35 * OD + 12);
       const hg = sweepSection(
@@ -287,7 +292,9 @@ export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }
     mand.nose0 = Number.isFinite(md.noseProjection) ? md.noseProjection : 0;
     const rr = Math.max(3, Math.min(0.14 * dia, 0.12 * OD + 3));
     const rod = mesh(new THREE.CylinderGeometry(rr, rr, 1, 20).rotateZ(Math.PI / 2).translate(-0.5, 0, 0), M.chrome, { name: 'mandrelRod' });
-    mandrel.add(rod); mand.rod = rod;
+    // Own group: the per-frame extraction toggle must not override the user's "Mandril" visibility.
+    const rodGroup = new THREE.Group(); rodGroup.name = 'mandrelRodGroup';
+    rodGroup.add(rod); mandrel.add(rodGroup); mand.rod = rod; mand.rodGroup = rodGroup;
   }
   mandrel.traverse((o) => { if (o.isMesh) vis.mandrel.push(o); });
 
@@ -318,7 +325,9 @@ export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }
     clampRod.scale.set(1, 1, rodLen);
     pdOpen.position.z = (tools.pressureDieOpen ?? 0) * L.pdOpenStroke;
     pdTravel.position.x = tools.pressureDieTravel || 0;
-    mandrelHead.visible = !((tools.loadOffsetY || 0) > 0);
+    // Extracted through the rear before the part is unloaded (kinematics `mandrelOut`).
+    mandrelHead.visible = !tools.mandrelOut;
+    if (mand.rodGroup) mand.rodGroup.visible = !tools.mandrelOut;
     if (mand.type !== 'none') {
       const nose = mand.nose0 + (tools.mandrelOffset || 0);
       mand.shank.position.set(nose, 0, 0);

@@ -11,6 +11,7 @@ Los roles se pueden forzar con --role índice=rol.
 
 Uso:  python step_tooling.py herramental.stp salida.json [--od 82.55] [--deflection 0.25]
                              [--role 2=bendDie --role 5=wiperDie ...]
+                             [--resize pressureDie=600 --resize clampDie=90 --resize clampInsert=90]
 Requiere OCP (pip install cadquery-ocp).
 """
 import sys, json, math, base64, argparse
@@ -91,6 +92,9 @@ def main():
     ap.add_argument('--deflection', type=float, default=0.25)
     ap.add_argument('--role', action='append', default=[], help='índice=rol para forzar la clasificación')
     ap.add_argument('--name', default=None)
+    ap.add_argument('--resize', action='append', default=[],
+                    help='rol=longitud (mm): ajusta la longitud a lo largo del tubo desplazando el extremo lejano '
+                         'a través del mayor tramo sin vértices (no deforma barrenos ni ranuras)')
     a = ap.parse_args()
 
     parts = []
@@ -158,12 +162,39 @@ def main():
     for spec in a.role:
         i, r = spec.split('='); assert r in ROLES, f'rol desconocido {r}'; parts[int(i)]['role'] = r
 
+    resize = {}
+    for spec in a.resize:
+        r, v = spec.split('='); assert r in ROLES, f'rol desconocido {r}'; resize[r] = float(v)
+
+    def resize_x(pts, new_len):
+        # Move the far end (away from the tangent) through the widest vertex-free span along X.
+        xs = sorted(set(round(q[0], 4) for q in pts)); lo, hi = xs[0], xs[-1]
+        delta = new_len - (hi - lo)
+        behind = abs(hi) <= abs(lo)               # part lies behind the tangent (x ≤ 0)
+        gaps = sorted(((xs[i + 1] - xs[i], xs[i], xs[i + 1]) for i in range(len(xs) - 1)), reverse=True)
+        w, g0, g1 = gaps[0]
+        if delta < 0 and w <= -delta + 0.5:
+            sys.exit(f'No hay un tramo libre de {-delta:.1f} mm para acortar la pieza; ajuste el modelo en CAD')
+        cut = (g0 + g1) / 2
+        for q in pts:
+            if behind and q[0] < cut: q[0] -= delta
+            if not behind and q[0] > cut: q[0] += delta
+        return round(hi - lo + delta, 3), round(cut, 1)
+
     for p in parts:
         pos, idx = mesh(p['shape'], a.deflection)
         off = p['open_offset']
-        mp = array('f'); 
+        pts = []
         for q in pos:
-            m = to_machine(q); m[2] -= off; mp.extend(m)
+            m = to_machine(q); m[2] -= off; pts.append(m)
+        if p['role'] in resize:
+            old = p['hi'][0] - p['lo'][0]
+            new, cut = resize_x(pts, resize[p['role']])
+            if p['hi'][0] <= 1.0: p['lo'][0] = p['hi'][0] - new
+            else: p['hi'][0] = p['lo'][0] + new
+            print(f"  {p['role']}: longitud {old:.1f} → {new:.1f} mm (corte en x = {cut} mm)", file=sys.stderr)
+        mp = array('f')
+        for m in pts: mp.extend(m)
         mi = array('I', idx)
         out_parts.append({
             'index': p['index'], 'role': p['role'], 'openOffset': round(off, 3),
@@ -190,6 +221,9 @@ def main():
         'dims': {
             'dieClr': round(R, 3), 'grooveR': round(rg, 3), 'dieHeight': role_h('bendDie'),
             'dieOuterR': round(R, 2),   # groove centred on the die rim (groove depth = tube radius)
+            # Die bore: smallest cylinder of the die coaxial with the bend axis (the machine spindle fits it).
+            'dieBoreR': round(min((c[1] for c in next(p for p in parts if p['role'] == 'bendDie')['cyls']
+                                   if abs(abs(dot(norm(c[2]), axis)) - 1) < 1e-3 and dist_axis(c[3]) < 1), default=0.25 * R), 2),
             'clampLength': role_len('clampDie') or role_len('clampInsert'), 'clampWidth': role_w('clampDie'), 'clampHeight': role_h('clampDie'),
             'pressureDieLength': role_len('pressureDie'), 'pressureDieWidth': role_w('pressureDie'), 'pressureDieHeight': role_h('pressureDie'),
             'wiperLength': role_len('wiperDie'), 'wiperHolderLength': role_len('wiperHolder'),
