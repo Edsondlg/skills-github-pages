@@ -94,10 +94,58 @@ function makeReader(parsed) {
     }
     return out;
   };
-  return { E, ls, get, point, direction, placement, faceVertices };
+  // Centres and radii of the CIRCLE edges on a face's boundaries (weld bead profiles, tube end circles).
+  const faceCircles = (face) => {
+    const out = [];
+    for (const b of face.args[1] || []) {
+      const el = entityPart(get(get(b)?.args[1]), 'EDGE_LOOP');
+      if (!el) continue;
+      for (const oer of el.args[1] || []) {
+        const oe = entityPart(get(oer), 'ORIENTED_EDGE');
+        const ec = oe && entityPart(get(oe.args[3]), 'EDGE_CURVE');
+        const c = ec && entityPart(get(ec.args[3]), 'CIRCLE');
+        if (!c) continue;
+        const pl = placement(c.args[1]);
+        if (pl) out.push({ c: pl.loc, r: c.args[2] * ls });
+      }
+    }
+    return out;
+  };
+  return { E, ls, get, point, direction, placement, faceVertices, faceCircles };
 }
 
-// Group ADVANCED_FACEs by solid body.
+// ---------- presentation (colours) ----------
+const PREDEFINED_COLOURS = { red: [1, 0, 0], green: [0, 1, 0], blue: [0, 0, 1], yellow: [1, 1, 0], magenta: [1, 0, 1], cyan: [0, 1, 1], black: [0, 0, 0], white: [1, 1, 1] };
+/** Surface colour per styled item id: Map(id → { name, rgb: [r, g, b] 0..1 }). Curve/point styles are ignored. */
+function readStyles(rd) {
+  const { E, get } = rd;
+  const colourOf = (ref, depth = 0, names = []) => {
+    const e = get(ref);
+    if (!e || depth > 10) return null;
+    const t = e.type;
+    if (t === 'CURVE_STYLE' || t === 'POINT_STYLE' || t === 'TEXT_STYLE') return null;
+    const nm = typeof e.args?.[0] === 'string' ? e.args[0].trim() : '';
+    if (t === 'COLOUR_RGB') return { name: nm || names.find(Boolean) || '', rgb: [e.args[1], e.args[2], e.args[3]].map((v) => clamp(Number(v) || 0, 0, 1)) };
+    if (t === 'DRAUGHTING_PRE_DEFINED_COLOUR' && PREDEFINED_COLOURS[nm]) return { name: names.find(Boolean) || nm, rgb: PREDEFINED_COLOURS[nm] };
+    const next = (t === 'FILL_AREA_STYLE' || t === 'FILL_AREA_STYLE_COLOUR') && nm ? [nm, ...names] : names;
+    for (const a of (e.args || []).flat(3)) {
+      if (a && typeof a === 'object' && 'ref' in a) { const c = colourOf(a, depth + 1, next); if (c) return c; }
+    }
+    return null;
+  };
+  const out = new Map();
+  for (const e of E.values()) {
+    if (e.type !== 'STYLED_ITEM' && e.type !== 'OVER_RIDING_STYLED_ITEM') continue;
+    const item = e.args[2]?.ref;
+    if (item == null) continue;
+    let c = null;
+    for (const st of e.args[1] || []) { c = colourOf(st); if (c) break; }
+    if (c && (!out.has(item) || e.type === 'OVER_RIDING_STYLED_ITEM')) out.set(item, c);
+  }
+  return out;
+}
+
+// Group ADVANCED_FACEs by solid body: [{ id, name, faces: [{ id, face }] }] (face = ADVANCED_FACE part).
 function collectBodies(rd) {
   const { E, get } = rd;
   const shellFaces = (shellRef) => {
@@ -108,32 +156,34 @@ function collectBodies(rd) {
     return list.map((r) => get(r)).filter((f) => f && entityPart(f, 'ADVANCED_FACE'));
   };
   const bodies = [];
+  const nameOf = (e) => (typeof e.args[0] === 'string' ? e.args[0] : '');
   for (const e of E.values()) {
-    if (e.type === 'MANIFOLD_SOLID_BREP') bodies.push(shellFaces(e.args[1]));
+    if (e.type === 'MANIFOLD_SOLID_BREP') bodies.push({ id: e.id, name: nameOf(e), faces: shellFaces(e.args[1]) });
     else if (e.type === 'BREP_WITH_VOIDS') {
       const faces = shellFaces(e.args[1]);
       for (const v of e.args[2] || []) faces.push(...shellFaces(v));
-      bodies.push(faces);
+      bodies.push({ id: e.id, name: nameOf(e), faces });
     } else if (e.type === 'SHELL_BASED_SURFACE_MODEL') {
       const faces = [];
       for (const s of e.args[1] || []) faces.push(...shellFaces(s));
-      bodies.push(faces);
+      bodies.push({ id: e.id, name: nameOf(e), faces });
     }
   }
-  const nonEmpty = bodies.filter((b) => b.length);
-  if (nonEmpty.length) return nonEmpty.map((b) => b.map((f) => entityPart(f, 'ADVANCED_FACE')));
+  const wrap = (f) => ({ id: f.id, face: entityPart(f, 'ADVANCED_FACE') });
+  const nonEmpty = bodies.filter((b) => b.faces.length);
+  if (nonEmpty.length) return nonEmpty.map((b) => ({ ...b, faces: b.faces.map(wrap) }));
   const all = [];
-  for (const e of E.values()) { const f = entityPart(e, 'ADVANCED_FACE'); if (f) all.push(f); }
-  return all.length ? [all] : [];
+  for (const e of E.values()) if (entityPart(e, 'ADVANCED_FACE')) all.push(wrap(e));
+  return all.length ? [{ id: null, name: '', faces: all }] : [];
 }
 
-// Describe each face of a body geometrically.
+// Describe each face of a body geometrically ({ id, face } items from collectBodies).
 function describeFaces(rd, faces) {
   const out = [];
-  for (const f of faces) {
+  for (const { id, face: f } of faces) {
     const surf = rd.get(f.args[2]);
     const kind = surfaceKind(surf);
-    const d = { kind, verts: rd.faceVertices(f) };
+    const d = { id, kind, verts: rd.faceVertices(f) };
     if (kind === 'cylinder' || kind === 'torus' || kind === 'cone') {
       const pl = rd.placement(surf.args[1]);
       if (!pl) { d.kind = 'other'; out.push(d); continue; }
@@ -661,18 +711,18 @@ export function extractTube(parsed, { fileName, defaultWall } = {}) {
   if (!bodies.length) {
     throw new Error('El archivo STEP no contiene caras de sólido (ADVANCED_FACE): exporte el tubo como sólido B-rep (AP203/AP214/AP242).');
   }
-  let descs = null;
-  let outer = null;
-  let bodiesWithCyl = 0;
+  // The bent tube: prefer bodies that are not a single straight cylinder (a straight body next to the bent
+  // one is its development / blank), then the largest outer cylindrical area.
+  const cands = [];
   for (const b of bodies) {
-    const ds = describeFaces(rd, b);
+    const ds = describeFaces(rd, b.faces);
     const o = outerRadiusOf(ds);
-    if (!o) continue;
-    bodiesWithCyl++;
-    if (!outer || o.area > outer.area) { outer = o; descs = ds; }
+    if (o) cands.push({ body: b, ds, o, straight: isStraightBody(ds) });
   }
-  if (!outer) throw new Error('No se encontraron superficies cilíndricas: el archivo no parece contener un tubo.');
-  if (bodiesWithCyl > 1) warnings.push(`El archivo contiene ${bodiesWithCyl} sólidos; se usó el tubo con mayor superficie cilíndrica exterior.`);
+  if (!cands.length) throw new Error('No se encontraron superficies cilíndricas: el archivo no parece contener un tubo.');
+  const byArea = (a, b) => b.o.area - a.o.area;
+  const main = cands.filter((c) => !c.straight).sort(byArea)[0] ?? cands.slice().sort(byArea)[0];
+  const descs = main.ds, outer = main.o;
 
   const rOut = outer.r;
   const OD = 2 * rOut;
@@ -719,6 +769,10 @@ export function extractTube(parsed, { fileName, defaultWall } = {}) {
   }
   const stats = wall ? wallStats(wall) : { nominalWall: null, minWall: null, maxWall: null, variableWall: false };
 
+  // Design data next to the bent tube: colours, the straight development (blank) and weld seams.
+  const styles = readStyles(rd);
+  const design = extractDesign({ rd, styles, bodies, cands, main, rOut, tol, segments, totalLength, wall, warnings });
+
   const productName = (parsed.header && parsed.header.productNames || []).find((n) => n && n.trim());
   const baseName = fileName ? String(fileName).replace(/^.*[\\/]/, '').replace(/\.(stp|step)$/i, '') : '';
   return {
@@ -729,6 +783,9 @@ export function extractTube(parsed, { fileName, defaultWall } = {}) {
     wall,
     ...stats,
     totalLength,
+    paint: design.paint,
+    blank: design.blank,
+    seam: design.seam,
     source: {
       format: 'STEP',
       schema: parsed.header ? parsed.header.schema : '',
@@ -738,6 +795,194 @@ export function extractTube(parsed, { fileName, defaultWall } = {}) {
       warnings,
     },
   };
+}
+
+// ---------- design data: blank, paint, weld seam ----------
+const WELD_RE = /sold|weld|cord[oó]n|seam|costura/i;
+const rgbKey = (c) => c.rgb.map((v) => Math.round(v * 255)).join(',');
+
+/** True when every cylinder/cone of the body shares one axis line and there are no tori or free-form faces. */
+function isStraightBody(ds) {
+  let ref = null;
+  for (const d of ds) {
+    if (d.kind === 'torus' || d.kind === 'bspline' || d.kind === 'other') return false;
+    if (d.kind !== 'cylinder' && d.kind !== 'cone') continue;
+    if (!ref) { ref = d; continue; }
+    if (norm(cross(d.axis, ref.axis)) > 1e-3) return false;
+    const q = sub(d.loc, ref.loc);
+    if (norm(sub(q, mul(ref.axis, dot(q, ref.axis)))) > 1e-3 * Math.max(1, ref.r)) return false;
+  }
+  return !!ref;
+}
+
+/** Merge consecutive zones with the same colour; drop zones shorter than tol. */
+function mergeZones(zones, tol) {
+  const out = [];
+  for (const z of zones.slice().sort((a, b) => a.s0 - b.s0)) {
+    if (z.s1 - z.s0 <= tol) continue;
+    const last = out[out.length - 1];
+    if (last && last.key === z.key && z.s0 <= last.s1 + 10 * tol) last.s1 = Math.max(last.s1, z.s1);
+    else out.push({ ...z });
+  }
+  return out.map(({ key: _k, ...z }) => z);
+}
+const distinctColours = (zones) => new Set(zones.map((z) => z.color.map((v) => Math.round(v * 255)).join(','))).size;
+
+/** Piecewise-linear wall profile {s0,s1,t0,t1}[] → t(s). */
+function profileAt(pieces) {
+  return (s) => {
+    let lo = 0, hi = pieces.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pieces[mid].s0 <= s) lo = mid; else hi = mid - 1; }
+    const p = pieces[lo];
+    if (!(p.s1 > p.s0)) return p.t0;
+    return p.t0 + (p.t1 - p.t0) * clamp((s - p.s0) / (p.s1 - p.s0), 0, 1);
+  };
+}
+
+function extractDesign({ rd, styles, bodies, cands, main, rOut, tol, segments, totalLength, wall, warnings }) {
+  const styleOf = (faceId, bodyId) => styles.get(faceId) ?? styles.get(bodyId) ?? null;
+  const zoneOf = (c, s0, s1) => ({ s0, s1, color: c.rgb.slice(), name: c.name || `rgb(${rgbKey(c)})`, key: rgbKey(c) });
+  const project = makeProjector(segments);
+
+  // Paint of the bent tube: outer faces by arc length from end A (colour only along s).
+  let paint = null;
+  {
+    const zones = [];
+    for (const d of main.ds) {
+      const c = styleOf(d.id, main.body.id);
+      if (!c || !d.verts.length) continue;
+      const pr = d.verts.map(project);
+      if (pr.some((q) => q.d < rOut - 0.02 * rOut)) continue;          // inner or end face
+      const s0 = Math.min(...pr.map((q) => q.s)), s1 = Math.max(...pr.map((q) => q.s));
+      zones.push(zoneOf(c, s0, s1));
+    }
+    const z = mergeZones(zones, tol);
+    if (z.length && distinctColours(z) > 1) paint = z;
+  }
+
+  // Blank: a straight body with the same outer radius, at least half as long as the part.
+  let blank = null;
+  const others = cands.filter((c) => c !== main);
+  const blankCands = [];
+  for (const c of others) {
+    if (!c.straight || Math.abs(c.o.r - rOut) > Math.max(tol, 2e-3 * rOut)) continue;
+    const ref = c.ds.find((d) => d.kind === 'cylinder' && Math.abs(d.r - rOut) <= Math.max(tol, 2e-3 * rOut));
+    const O = ref.loc, A = ref.axis;
+    const ax = (p) => dot(sub(p, O), A);
+    const rad = (p) => { const q = sub(p, O); return norm(sub(q, mul(A, dot(q, A)))); };
+    let amin = Infinity, amax = -Infinity;
+    for (const d of c.ds) for (const v of d.verts) { const a = ax(v); amin = Math.min(amin, a); amax = Math.max(amax, a); }
+    const L = amax - amin;
+    if (!(L >= 0.5 * totalLength)) continue;
+    const inner = [], zones = [];
+    for (const d of c.ds) {
+      if ((d.kind !== 'cylinder' && d.kind !== 'cone') || !d.verts.length) continue;
+      const as = d.verts.map(ax), lo = Math.min(...as), hi = Math.max(...as);
+      if (hi - lo <= tol) continue;
+      const rAt = (a) => { const sel = d.verts.filter((v) => Math.abs(ax(v) - a) <= Math.max(tol, 1e-6 * L)); return sel.reduce((m, v) => m + rad(v), 0) / sel.length; };
+      const r0 = d.kind === 'cylinder' ? d.r : rAt(lo), r1 = d.kind === 'cylinder' ? d.r : rAt(hi);
+      if (Math.max(r0, r1) >= rOut - tol) {
+        const col = styleOf(d.id, c.body.id);
+        if (col) zones.push(zoneOf(col, lo - amin, hi - amin));
+      } else inner.push({ s0: lo - amin, s1: hi - amin, t0: rOut - r0, t1: rOut - r1 });
+    }
+    if (!inner.length) continue;
+    inner.sort((a, b) => a.s0 - b.s0);
+    const pieces = [];
+    for (const q of inner) {
+      const last = pieces[pieces.length - 1];
+      if (last && q.s0 < last.s1 - tol) continue;                       // overlapping duplicate
+      if (last && q.s0 > last.s1 + tol) pieces.push({ s0: last.s1, s1: q.s0, t0: last.t1, t1: q.t0 });
+      pieces.push({ ...q });
+    }
+    if (pieces[0].s0 > tol) pieces.unshift({ s0: 0, s1: pieces[0].s0, t0: pieces[0].t0, t1: pieces[0].t0 });
+    const pl = pieces[pieces.length - 1];
+    if (pl.s1 < L - tol) pieces.push({ s0: pl.s1, s1: L, t0: pl.t1, t1: pl.t1 });
+    blankCands.push({ c, L, pieces, zones, O, A, amin });
+  }
+  const bc = blankCands.sort((a, b) => b.L - a.L)[0];
+  if (bc) {
+    // Orientation: the blank end that matches end A of the part (compare wall profiles, centred).
+    let flip = false;
+    if (wall && wall.length) {
+      const pw = profileAt(wall), bw = profileAt(bc.pieces), off = (bc.L - totalLength) / 2;
+      let e0 = 0, e1 = 0;
+      for (let k = 0; k <= 200; k++) {
+        const p = (k / 200) * totalLength, u = clamp(p + off, 0, bc.L);
+        e0 += Math.abs(pw(p) - bw(u)); e1 += Math.abs(pw(p) - bw(bc.L - u));
+      }
+      flip = e1 < e0 - 1e-6;
+    }
+    const fl = (z) => (flip ? { ...z, s0: bc.L - z.s1, s1: bc.L - z.s0, ...('t0' in z ? { t0: z.t1, t1: z.t0 } : {}) } : z);
+    const pieces = bc.pieces.map(fl).sort((a, b) => a.s0 - b.s0);
+    const zones = mergeZones(bc.zones.map(fl), tol);
+    const ts = pieces.flatMap((q) => [q.t0, q.t1]);
+    blank = {
+      name: bc.c.body.name || 'Desarrollo', length: bc.L, wall: pieces, minWall: Math.min(...ts), maxWall: Math.max(...ts),
+      paint: zones.length && distinctColours(zones) > 1 ? zones : null, seam: null,
+    };
+    bc.ref = { O: bc.O, A: bc.A };
+  }
+
+  // Weld seams: other bodies named/coloured as a weld, or thin bodies lying on the tube surface.
+  let seam = null;
+  const first = segments[0], last = segments[segments.length - 1];
+  const bendA = segments.find((g) => g.type === 'bend'), bendB = [...segments].reverse().find((g) => g.type === 'bend');
+  const frame = (end) => {                                 // material frame on the front straight (§3)
+    const st = end === 'A' ? first : last, bd = end === 'A' ? bendA : bendB;
+    if (!st || st.type !== 'straight' || !bd) return null;
+    const X = end === 'A' ? neg(st.dir) : st.dir;
+    const Z = unit(sub(end === 'A' ? bd.p0 : bd.p1, bd.center));
+    return { st, X, Y: cross(Z, X), Z };
+  };
+  const frames = { A: frame('A'), B: frame('B') };
+  for (const b of bodies) {
+    if (b === main.body || (bc && b === bc.c.body)) continue;
+    const col = styles.get(b.id) ?? b.faces.map((f) => styles.get(f.id)).find(Boolean) ?? null;
+    const named = WELD_RE.test(b.name || '') || WELD_RE.test(col?.name || '');
+    // Probe points: centres of the small circles (bead profile) when there are any, else the vertices.
+    const centres = [], verts = [];
+    for (const { face } of b.faces) {
+      for (const c of rd.faceCircles(face)) if (c.r < 0.25 * rOut) centres.push(c.c);
+      for (const v of rd.faceVertices(face)) verts.push(v);
+    }
+    const probes = centres.length ? centres : verts;
+    if (!probes.length) continue;
+    // On the bent tube?
+    const pr = probes.map(project);
+    const onPart = pr.every((q) => q.d > 0.85 * rOut && q.d < 1.3 * rOut);
+    const span = Math.max(...pr.map((q) => q.s)) - Math.min(...pr.map((q) => q.s));
+    if (onPart && (named || span >= 0.3 * totalLength)) {
+      const phi = {};
+      for (const end of ['A', 'B']) {
+        const F = frames[end];
+        if (!F) continue;
+        let cy = 0, cz = 0, n = 0;
+        for (const P of probes) {
+          const t = dot(sub(P, F.st.p0), F.st.dir);
+          if (t < -tol || t > F.st.length + tol) continue;
+          const r = sub(sub(P, F.st.p0), mul(F.st.dir, t));
+          const d = norm(r);
+          if (d < 0.85 * rOut || d > 1.3 * rOut) continue;
+          cy += dot(r, F.Y) / d; cz += dot(r, F.Z) / d; n++;
+        }
+        if (n) phi[end] = Math.atan2(cz, cy) / DEG;
+      }
+      if (!seam && (phi.A != null || phi.B != null)) {
+        seam = { phiA: phi.A ?? null, phiB: phi.B ?? null, name: b.name || col?.name || 'Cordón de soldadura', color: col ? col.rgb.slice() : null, laser: /l[aá]ser/i.test(`${b.name} ${col?.name ?? ''}`) };
+      }
+      continue;
+    }
+    // On the blank?
+    if (blank && bc?.ref) {
+      const { O, A } = bc.ref;
+      const onBlank = probes.every((P) => { const q = sub(P, O); const d = norm(sub(q, mul(A, dot(q, A)))); return d > 0.85 * rOut && d < 1.3 * rOut; });
+      if (onBlank) blank.seam = { name: b.name || col?.name || 'Cordón de soldadura', color: col ? col.rgb.slice() : null, laser: /l[aá]ser/i.test(`${b.name} ${col?.name ?? ''}`) };
+    }
+  }
+  const extra = bodies.length - 1 - (blank ? 1 : 0) - (seam ? 1 : 0) - (blank?.seam ? 1 : 0);
+  if (extra > 0) warnings.push(`El archivo contiene ${bodies.length} sólidos; se usó el tubo "${main.body.name || 'principal'}"${blank ? `, el desarrollo "${blank.name}"` : ''}${seam ? ` y el cordón "${seam.name}"` : ''}; ${extra} sólido(s) no se reconocieron y se ignoraron.`);
+  return { paint, blank, seam };
 }
 
 /** Parse STEP text and extract the tube. */

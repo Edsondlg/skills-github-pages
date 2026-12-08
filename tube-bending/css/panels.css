@@ -297,6 +297,7 @@
 .pp-sample-desc { font-size: var(--fs-xs); color: var(--fg-muted); line-height: 1.35; }
 .pp-sample-mat { font-size: 10.5px; color: var(--fg-muted); margin-top: auto; }
 .pp-sample-mat b { color: var(--fg); font-weight: 500; }
+.pp-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.25); }
 .pp-badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-family: var(--font-cond); font-weight: 600; font-size: var(--fs-xs); background: var(--accent); color: var(--accent-ink); }
 .pnl-pieza .pnl-kv { grid-template-columns: auto minmax(0, 1fr); }
 .pnl-pieza .pnl-kv dd.pp-dd-text { font-family: var(--font-ui); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; min-width: 0; }

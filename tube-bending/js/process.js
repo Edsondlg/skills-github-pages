@@ -28,6 +28,17 @@ const f1 = (x) => Number(x).toFixed(1);
 const signed = (x) => `${x >= 0 ? '+' : ''}${f1(x)}`;
 const MANDREL_RANK = { none: 0, plug: 1, ball: 2 };
 
+/** Piecewise-linear profile {s0,s1,t0,t1}[] (sorted) → t(s). */
+function piecesAt(pieces) {
+  return (s) => {
+    let lo = 0, hi = pieces.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pieces[mid].s0 <= s) lo = mid; else hi = mid - 1; }
+    const p = pieces[lo];
+    if (!(p.s1 > p.s0)) return p.t0;
+    return p.t0 + (p.t1 - p.t0) * Math.min(1, Math.max(0, (s - p.s0) / (p.s1 - p.s0)));
+  };
+}
+
 /** Wall profile of the part as a function of the distance sp from the FRONT end (the end bent first). */
 function partWallProfile(tube, front, options, warnings, assumptions) {
   const pieces = Array.isArray(tube.wall) && tube.wall.length ? tube.wall : null;
@@ -85,7 +96,19 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   const inSetup2 = (i) => i >= split;
 
   // ─── 1. Part wall profile and per-bend quantities (part coordinates from the front end) ───
-  const wall = partWallProfile(tube, front, opts, warnings, assumptions);
+  // With a development (straight blank) in the STEP, the wall comes from the blank: it is the material
+  // that is actually bent (e.g. a tailor-rolled tube); the bent model's inner surfaces are only compared.
+  const partLength = lraLength(lra);
+  const blank = opts.useBlank === false || !(tube.blank?.wall?.length) ? null : tube.blank;
+  let wall;
+  if (blank) {
+    const Lb = blank.length, off = (Lb - partLength) / 2, bw = piecesAt(blank.wall);
+    const uOfP = (p) => (front === 'A' ? off + p : Lb - off - p);
+    const kinks = [...new Set(blank.wall.flatMap((q) => [q.s0, q.s1]))].map((u) => (front === 'A' ? u - off : Lb - off - u)).filter((p) => p >= 0 && p <= partLength).sort((a, b) => a - b);
+    wall = { at: (p) => bw(Math.min(Lb, Math.max(0, uOfP(p)))), kinks, max: blank.maxWall };
+    assumptions.push(`Espesor tomado del desarrollo "${blank.name}" del STEP: tubo recto de ${f1(Lb)} mm, pared ${blank.minWall.toFixed(2)}–${blank.maxWall.toFixed(2)} mm`);
+  } else wall = partWallProfile(tube, front, opts, warnings, assumptions);
+  const modelWall = blank && Array.isArray(tube.wall) && tube.wall.length ? partWallProfile(tube, front, opts, [], []) : null;
   const tooling = opts.tooling && Number(opts.tooling.dieClr) > 0 ? opts.tooling : null;
   // Radius the tube is actually wrapped on: the imported die's CLR, else the CAD CLR (generated die).
   const dieClrOf = (b) => (tooling ? Number(tooling.dieClr) : b.clr);
@@ -95,7 +118,6 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     const off = lra.bends.filter((b) => Math.abs(b.clr - tooling.dieClr) > 0.1);
     if (off.length) assumptions.push(`El dado importado (CLR ${f1(tooling.dieClr)} mm) dobla con un radio distinto al del CAD (${[...new Set(off.map((b) => f1(b.clr)))].join(', ')} mm): el CLR final resulta de la recuperación elástica`);
   }
-  const partLength = lraLength(lra);
   const info = [];
   {
     let sp = 0;
@@ -117,6 +139,17 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       info.push({ p0, p1, t, dieClr, springback: springbackDeg, angleLoad, clrAfter: dieClr * angleLoad / b.A, rec, moment });
       sp = p1;
     }
+  }
+  if (modelWall) {
+    // Bent model vs development: report bends where the local wall differs.
+    const diffs = [];
+    info.forEach((x, i) => {
+      let m = 0;
+      for (let k = 0; k < WALL_SAMPLES; k++) m += modelWall.at(x.p0 + (x.p1 - x.p0) * (k + 0.5) / WALL_SAMPLES);
+      m /= WALL_SAMPLES;
+      if (Math.abs(m - x.t) > 0.1) diffs.push(`D${i + 1}: ${m.toFixed(2)} → ${x.t.toFixed(2)} mm`);
+    });
+    if (diffs.length) assumptions.push(`El tubo doblado del STEP y su desarrollo difieren en la pared de los dobleces (modelo doblado → desarrollo, se usa el desarrollo): ${diffs.join('; ')}`);
   }
   if (opts.springbackFactor !== 1) assumptions.push(`Recuperación elástica del modelo multiplicada por ${opts.springbackFactor} (calibración del usuario)`);
 
@@ -223,16 +256,22 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     warnings.push(`Montaje 2: la varilla del mandril no puede pasar por los dobleces ya formados; los dobleces ${Array.from({ length: nb - split }, (_, i) => nb - i).join(', ')} se doblan sin mandril`);
   }
 
-  // Blank length given by the user: the extra over the required material is split between both ends
-  // (trim allowance); if it is shorter than required, the required length is kept and reported.
-  if (Number(opts.cutLength) > 0) {
+  // Blank length given by the user (or the development in the STEP): the extra over the required
+  // material is split between both ends (trim allowance); if it is shorter than required, the required
+  // length is kept and reported.
+  const cutTarget = Number(opts.cutLength) > 0 ? Number(opts.cutLength) : blank ? blank.length : 0;
+  if (blank && Number(opts.cutLength) > 0 && Math.abs(Number(opts.cutLength) - blank.length) > 0.5) {
+    warnings.push(`El desarrollo del STEP mide ${f1(blank.length)} mm; se simula el tubo de corte de ${f1(opts.cutLength)} mm indicado (las zonas de espesor se centran en él)`);
+  }
+  if (cutTarget > 0) {
     const required = frontScrap + feedL.reduce((a, b) => a + b, 0) + info.reduce((a, x) => a + x.dieClr * x.angleLoad * DEG, 0) + tailL + tailScrap;
-    const extra = Number(opts.cutLength) - required;
+    const extra = cutTarget - required;
+    const what = Number(opts.cutLength) > 0 ? 'Tubo de corte' : 'Tubo de corte = desarrollo del STEP';
     if (extra >= -1e-6) {
       frontScrap += extra / 2; tailScrap += extra / 2;
-      assumptions.push(`Tubo de corte de ${f1(opts.cutLength)} mm: ${f1(extra)} mm de sobrante repartidos en ambos extremos (${f1(extra / 2)} mm c/u)`);
+      assumptions.push(`${what} de ${f1(cutTarget)} mm: ${f1(extra)} mm de sobrante repartidos en ambos extremos (${f1(extra / 2)} mm c/u)`);
     } else {
-      warnings.push(`El tubo de corte de ${f1(opts.cutLength)} mm es más corto que el material requerido (${f1(required)} mm): faltan ${f1(-extra)} mm`);
+      warnings.push(`${what} de ${f1(cutTarget)} mm es más corto que el material requerido (${f1(required)} mm): faltan ${f1(-extra)} mm`);
     }
   }
   assumptions.push(`Mordaza: si la recta frontal es menor que la mordaza se agrega material de sujeción al frente (se recorta después); boquilla: sujeción ${f1(collet.gripLength)} mm + ${f1(colletSafety)} mm de holgura al punto de tangencia`);
@@ -262,15 +301,39 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     const u = Math.min(1, Math.max(0, (s - z.m0) / (z.m1 - z.m0)));
     return z.p0 + (z.p1 - z.p0) * u;
   };
-  const wallAt = (s) => wall.at(partOf(Math.min(cutLength, Math.max(0, s))));
-  const breakpoints = [];
-  for (const k of wall.kinks) {
-    const z = realZones.find((x) => x.p1 > x.p0 && k >= x.p0 - 1e-9 && k <= x.p1 + 1e-9);
-    if (!z) continue;
-    breakpoints.push(z.m0 + (Math.min(Math.max(k, z.p0), z.p1) - z.p0) * (z.m1 - z.m0) / (z.p1 - z.p0));
+  // Material ↔ part: s ↦ partOf(s); a part station p ↦ material (inverse on the non-scrap zones).
+  const materialOf = (pp) => {
+    const z = realZones.find((x) => x.p1 > x.p0 && pp >= x.p0 - 1e-9 && pp <= x.p1 + 1e-9);
+    if (!z) return pp <= 0 ? 0 : cutLength;
+    return z.m0 + (Math.min(Math.max(pp, z.p0), z.p1) - z.p0) * (z.m1 - z.m0) / (z.p1 - z.p0);
+  };
+  let wallAt, breakpoints = [], paint = null;
+  if (blank) {
+    // Blank coordinate u (from the blank end at part end A) ↔ material s, blank centred on the cut tube.
+    const off = (blank.length - cutLength) / 2, bw = piecesAt(blank.wall);
+    const uOf = (sm) => (front === 'A' ? off + sm : blank.length - off - sm);
+    const sOf = (u) => (front === 'A' ? u - off : blank.length - off - u);
+    wallAt = (sm) => bw(Math.min(blank.length, Math.max(0, uOf(Math.min(cutLength, Math.max(0, sm))))));
+    for (const q of blank.wall) for (const u of [q.s0, q.s1]) { const sm = sOf(u); if (sm > 1e-6 && sm < cutLength - 1e-6) breakpoints.push(sm); }
+    if (blank.paint) paint = blank.paint.map((z) => ({ ...z, s0: Math.max(0, Math.min(sOf(z.s0), sOf(z.s1))), s1: Math.min(cutLength, Math.max(sOf(z.s0), sOf(z.s1))) }));
+  } else {
+    wallAt = (sm) => wall.at(partOf(Math.min(cutLength, Math.max(0, sm))));
+    for (const k of wall.kinks) {
+      const z = realZones.find((x) => x.p1 > x.p0 && k >= x.p0 - 1e-9 && k <= x.p1 + 1e-9);
+      if (!z) continue;
+      breakpoints.push(z.m0 + (Math.min(Math.max(k, z.p0), z.p1) - z.p0) * (z.m1 - z.m0) / (z.p1 - z.p0));
+    }
   }
-  breakpoints.sort((a, b) => a - b);
-  const layout = { cutLength, frontScrap, tailScrap, tailLength: tailL, bends: layoutBends, wallAt, breakpoints };
+  if (!paint && tube.paint?.length) {
+    // Colours of the bent model (arc length from end A) carried onto the material; scrap takes the end colour.
+    const pOfA = (pa) => (front === 'A' ? pa : partLength - pa);
+    paint = tube.paint.map((z) => { const a = materialOf(pOfA(z.s0)), b = materialOf(pOfA(z.s1)); return { ...z, s0: Math.min(a, b), s1: Math.max(a, b) }; });
+    paint.sort((a, b) => a.s0 - b.s0);
+    paint[0].s0 = 0; paint[paint.length - 1].s1 = cutLength;
+  }
+  if (paint) paint = paint.filter((z) => z.s1 > z.s0).sort((a, b) => a.s0 - b.s0);
+  breakpoints = [...new Set(breakpoints)].sort((a, b) => a - b);
+  const layout = { cutLength, frontScrap, tailScrap, tailLength: tailL, bends: layoutBends, wallAt, breakpoints, paint, wallSource: blank ? 'blank' : 'part' };
 
   // ─── 5. Stack tooling ───
   const stacks = groups.map((g, k) => {

@@ -27,8 +27,19 @@ kin + sampler ──app glue──▶ viewer (dumb renderer)
   minWall: number|null, maxWall: number|null,
   variableWall: boolean,        // maxWall - minWall > 0.02 mm
   totalLength: number,          // Σ straight.length + Σ bend.clr·rad(bend.angle)
-  source: { format: 'STEP', schema, entityCount, lengthScale, surfaces: {cylinder, torus, cone, plane, bspline, other}, warnings: string[] }
+  source: { format: 'STEP', schema, entityCount, lengthScale, surfaces: {cylinder, torus, cone, plane, bspline, other}, warnings: string[] },
+  // Design data from the STEP (null when absent). Colours come from STYLED_ITEM → … → COLOUR_RGB on faces or solids.
+  paint: PaintZone[] | null,    // colours of the bent tube's outer faces by s (end A); only when ≥ 2 colours
+  blank: { name, length, wall: WallPiece[] /*s from the blank end matching part end A*/, minWall, maxWall,
+           paint: PaintZone[] | null, seam: { name, color, laser } | null } | null,
+                                // development: a straight solid with the same OD, ≥ half the part length;
+                                // oriented by comparing its wall to the part's (centred)
+  seam: { phiA, phiB /*material angle (°) with end A / B as the front end, null if not measurable*/,
+          name, color, laser: boolean } | null
+                                // weld solid on the part (named sold*/weld*/cordón*/seam*/costura* or ≥ 30 % long);
+                                // probes: centres of its small circles (bead profile), else its vertices
 }
+PaintZone = { s0, s1, color: [r, g, b] /*0..1*/, name }
 Segment =
   { type: 'straight', length, p0: [x,y,z], p1: [x,y,z], dir: [x,y,z] }          // dir unit p0→p1 (tangent if length 0)
 | { type: 'bend', clr, angle /*deg, (0,180]*/, p0, p1, center, normal, tIn, tOut, source: 'torus'|'inferred' }
@@ -79,9 +90,18 @@ plan.layout = {
   tailScrap,          // extra material behind the last straight for the collet, ≥ 0
   bends: [{ s0, s1 }],
   wallAt(s) → t,      // thickness at material station s (maps the TubeModel wall profile; stretches bend arcs by angleLoad/A)
-  breakpoints: number[] // s values where the wall profile has kinks (mesh stations must include them)
+  breakpoints: number[], // s values where the wall profile has kinks (mesh stations must include them)
+  paint: PaintZone[] | null, // design colours along the material (s), contiguous over [0, cutLength]
+  wallSource: 'blank' | 'part'
 }
 ```
+
+With `tube.blank` (and `options.useBlank !== false`) the blank is the material that is bent: it is centred
+on the cut tube (u = (Lb − cutLength)/2 + s from its end-A side for front A, mirrored for front B) and
+gives `wallAt`, the breakpoints, the per-bend walls and `paint`; the cut length defaults to `blank.length`
+(an explicit `options.cutLength` wins, with a warning). Bends whose wall differs between the bent model
+and the blank are reported in the assumptions. Without a blank, `paint` is `tube.paint` carried from the
+part onto the material (scrap ends take the colour of the nearest zone).
 
 ## 5. Sequence (`plan.sequence`, produced by `planProcess`, consumed by kinematics)
 
@@ -168,11 +188,15 @@ planProcess({ tube, lra, material, machine, options }) → plan = {
 ```js
 const viewer = await createViewer(containerEl, { quality: 'high'|'medium' })
 viewer.setup({ OD, plan, material })                       // builds machine + tools sized from plan
-viewer.buildTube({ s: Float64Array, ringSegments, seamAngle, seamType /*null|'laser'*/, sampleVertex: (s, phiDeg) => ({ rOut0, rIn0, dOut, dIn, fields: { t, thinningPct, e1, e2, zone } }) })
+viewer.buildTube({ s: Float64Array, ringSegments, seamAngle, seamType /*null|'hf'|'laser'*/, sampleVertex: (s, phiDeg) => ({ rOut0, rIn0, dOut, dIn, fields: { t, thinningPct, e1, e2, zone } }),
+                   paint /*layout.paint|null*/, seamPaint /*{ name, color }|null: seam line drawn in 'design' mode*/ })
+// The app passes the effective seam (js/ui/app-state.js effectiveSeam): options.seamAngle when the user set
+// one, else tube.seam.phiA / phiB for the chosen front end (type from options.seamType, else 'laser' if the
+// STEP weld says láser). The same angle goes to the planner, mechanics and the section panel.
 viewer.setFrame({ poses: Float32Array /*16·N column-major*/, formed: Float32Array /*N, 0..1*/, tools: ToolState })
 viewer.setVisible(group, bool) // 'machine'|'bendDie'|'clampDie'|'pressureDie'|'wiperDie'|'mandrel'|'collet'|'tube'|'labels'|'floor'
-viewer.setColorMode(mode)      // 'realistic'|'thickness'|'thinning'|'majorStrain'|'fld'
-viewer.getLegend(mode) → { title, unit, stops: [{ value, color, label }] }
+viewer.setColorMode(mode)      // 'realistic'|'design'|'thickness'|'thinning'|'majorStrain'|'fld' ('design' needs paint)
+viewer.getLegend(mode) → { title, unit, categorical?, stops: [{ value, color, label }] }
 viewer.setCutaway(bool); viewer.setCamera(preset /*'iso'|'top'|'front'|'head'|'follow'*/)
 viewer.setLabels([{ position: [x,y,z], text }]); viewer.setSectionMarker(s|null)
 viewer.onPick(cb /*({ s, phi, point })*/); viewer.getMachineVolumes() → [{ name, min:[..], max:[..] }]

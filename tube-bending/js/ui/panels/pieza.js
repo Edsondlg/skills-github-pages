@@ -141,8 +141,9 @@ export function mount(el, ctx) {
     cur.actions?.setOption?.('seamAngle', v);
   });
   const seamType = h('select', { id: 'pieza-seam-type', class: 'pp-select pp-select-sm' },
-    h('option', { value: '' }, 'Alta frecuencia'), h('option', { value: 'laser' }, 'Láser'));
+    h('option', { value: 'hf' }, 'Alta frecuencia'), h('option', { value: 'laser' }, 'Láser'));
   seamType.addEventListener('change', () => cur.actions?.setOption?.('seamType', seamType.value || null));
+  const seamNote = h('p', { class: 'pnl-note', id: 'pieza-seam-note', hidden: true });
   const cfgCard = h('section', { class: 'pnl-card' },
     h('header', { class: 'pnl-card-head' }, h('h3', null, 'Preparación')),
     h('div', { class: 'pp-field' },
@@ -156,7 +157,8 @@ export function mount(el, ctx) {
     h('div', { class: 'pp-field' },
       h('label', { for: 'pieza-seam-type' }, 'Tipo de soldadura'),
       seamType),
-    h('p', { class: 'pnl-note' }, 'Ángulo de material φ del cordón: 0° = +Y de la máquina al cargar, 90° = +Z (extradós del primer doblez). Vacío = sin cordón (tubo sin costura).'));
+    seamNote,
+    h('p', { class: 'pnl-note' }, 'Ángulo de material φ del cordón: 0° = +Y de la máquina al cargar, 90° = +Z (extradós del primer doblez). Vacío = sin cordón (tubo sin costura) o el cordón del STEP si lo trae.'));
 
   // ── LRA ───────────────────────────────────────────────────────────────────────────────────
   const lraBody = h('tbody');
@@ -264,7 +266,31 @@ export function mount(el, ctx) {
         h('h4', { class: 'pnl-subhead' }, 'Espesor de pared t(s)', h('span', { class: 'pp-unit-inline' }, ' mm')),
         wallChart(tube),
         h('p', { class: 'pnl-note' }, 'Zonas sombreadas: dobleces (D1 = primero desde el extremo A).')) : null,
+      tube.blank ? blankBlock(tube.blank) : null,
       warns.length ? h('ul', { class: 'pp-warns' }, warns.map((w) => h('li', null, statusIcon('warning'), h('span', null, w)))) : null);
+  }
+
+  /** Desarrollo (tubo recto) del STEP: zonas de espesor con su color de diseño. */
+  function blankBlock(b) {
+    const colourAt = (u) => (b.paint ?? []).find((z) => u >= z.s0 - 1e-6 && u <= z.s1 + 1e-6);
+    const sw = (c) => h('i', { class: 'pp-swatch', style: { background: c ? `rgb(${c.map((v) => Math.round(v * 255)).join(',')})` : 'transparent' } });
+    return h('div', { class: 'pp-wwrap', id: 'pieza-blank' },
+      h('h4', { class: 'pnl-subhead' }, 'Desarrollo del STEP', h('span', { class: 'pp-unit-inline' }, ` · ${b.name || 'tubo recto'}`)),
+      h('p', { class: 'pnl-note' }, `Tubo recto de ${fmtMm(b.length, 1)}: es el material que se dobla (espesor, tubo de corte y colores del modo Diseño).`
+        + (b.seam ? ` Cordón: ${b.seam.name}.` : '')),
+      h('div', { class: 'pnl-scroll' }, h('table', { class: 'pnl-table pp-table' },
+        h('thead', null, h('tr', null,
+          h('th', { scope: 'col' }, 'Zona'),
+          h('th', { scope: 'col', class: 'num' }, 'Desde', h('span', { class: 'pp-unit' }, 'mm')),
+          h('th', { scope: 'col', class: 'num' }, 'Hasta', h('span', { class: 'pp-unit' }, 'mm')),
+          h('th', { scope: 'col', class: 'num' }, 'Pared', h('span', { class: 'pp-unit' }, 'mm')))),
+        h('tbody', null, b.wall.map((w) => {
+          const z = colourAt((w.s0 + w.s1) / 2);
+          return h('tr', null,
+            h('th', { scope: 'row', class: 'pp-dd-text' }, sw(z?.color), ' ', z?.name ?? (Math.abs(w.t1 - w.t0) > 1e-3 ? 'Transición' : 'Zona')),
+            h('td', { class: 'num' }, fmt(w.s0, 1)), h('td', { class: 'num' }, fmt(w.s1, 1)),
+            h('td', { class: 'num' }, Math.abs(w.t1 - w.t0) > 1e-3 ? `${fmt(w.t0, 2)} → ${fmt(w.t1, 2)}` : fmt(w.t0, 2)));
+        })))));
   }
 
   function renderForm() {
@@ -283,9 +309,15 @@ export function mount(el, ctx) {
     wallRow.hidden = !needWall;
     syncValue(wallInput, cur.options?.wall ?? null);
     if (needWall && cur.options?.wall == null) wallInput.setAttribute('aria-invalid', 'true');
+    const seam = cur.seam ?? null;
     syncValue(seamInput, cur.options?.seamAngle ?? null);
-    if (document.activeElement !== seamType) seamType.value = cur.options?.seamType === 'laser' ? 'laser' : '';
-    seamType.disabled = cur.options?.seamAngle == null;
+    seamInput.placeholder = seam?.source === 'step' ? fmt(seam.angle, 1) : '—';
+    if (document.activeElement !== seamType) seamType.value = (seam?.type ?? cur.options?.seamType) === 'laser' ? 'laser' : 'hf';
+    seamType.disabled = seam?.angle == null && cur.options?.seamAngle == null;
+    seamNote.hidden = seam?.source !== 'step';
+    seamNote.textContent = seam?.source === 'step'
+      ? `Cordón tomado del STEP${seam.name ? ` ("${seam.name}")` : ''}: φ = ${fmt(seam.angle, 1)}°${seam.type === 'laser' ? ', láser' : ''}. Escriba un ángulo para sustituirlo.`
+      : '';
   }
 
   function renderTables() {

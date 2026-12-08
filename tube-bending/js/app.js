@@ -16,7 +16,7 @@ import { parseTooling, toolingPlanOptions, parsePreset } from './tooling.js';
 import { h, svg, pill } from './ui/format.js';
 import { createTimeline } from './ui/timeline.js';
 import { createViewportOverlay, GROUPS } from './ui/viewport-overlay.js';
-import { setOrDelete, resolveMaterial, splitOptions, mandrelOption, presetPatch, parkTime, remapTime, nearestStation, bendLabels, partOptionsCleared } from './ui/app-state.js';
+import { setOrDelete, resolveMaterial, splitOptions, mandrelOption, presetPatch, parkTime, remapTime, nearestStation, bendLabels, partOptionsCleared, effectiveSeam, withSeam } from './ui/app-state.js';
 import * as pPieza from './ui/panels/pieza.js';
 import * as pProceso from './ui/panels/proceso.js';
 import * as pHerramental from './ui/panels/herramental.js';
@@ -76,7 +76,10 @@ async function recompute(patch = {}, { park = false } = {}) {
     const lra = lraFromTube(tube, { front: next.front });
     const material = resolveMaterial(next.materialId, next.materialOverrides);
     if (!material) throw new Error(`Material "${next.materialId}" no encontrado`);
-    const { processOptions, mechanicsOptions } = splitOptions(next.options, next.machineId, {
+    // Cordón: el del usuario o el del STEP (ángulo de material según el extremo inicial).
+    const seam = effectiveSeam(tube, next.options, next.front);
+    const options = withSeam(next.options, seam);
+    const { processOptions, mechanicsOptions } = splitOptions(options, next.machineId, {
       tooling: next.tooling ? toolingPlanOptions(next.tooling) : null, mandrel: mandrelOption(next.mandrelMode),
     });
     const machine = next.machineId === 'auto' ? undefined : MACHINES.find((m) => m.id === next.machineId);
@@ -95,7 +98,7 @@ async function recompute(patch = {}, { park = false } = {}) {
     let interference = [];
     if (viewer) {
       viewer.setup({ OD: tube.OD, plan, material, tooling: next.tooling ?? null });
-      buildTubeMesh(tube, stations, sampler, next.options);
+      buildTubeMesh(tube, stations, sampler, options, plan.layout.paint, seam);
       interference = kin.interference(viewer.getMachineVolumes(), tube.OD);
     }
     const phases = plan.sequence.phases;
@@ -105,8 +108,15 @@ async function recompute(patch = {}, { park = false } = {}) {
     Object.assign(state, patch, { importError: null, t });
     if (park) state.selection = { bend: Math.min(PARK_BEND, plan.bends.length - 1), s: null };
     else if (state.selection.bend != null && state.selection.bend >= plan.bends.length) state.selection = { bend: 0, s: null };
-    D = { text: next.text, tube, lra, plan, analysis, sampler, cost, material, kin, stations, midIdx, interference,
+    const newPart = !D || D.tube !== tube;
+    D = { text: next.text, tube, lra, plan, analysis, sampler, cost, material, kin, stations, midIdx, interference, seam,
       poses: new Float32Array(16 * N), formed: new Float32Array(N), total };
+    // Pieza con colores de diseño (zonas de espesor del STEP): se muestra pintada al cargarla.
+    const hasPaint = !!plan.layout.paint?.length;
+    overlay.setModes({ design: hasPaint });
+    if (newPart && hasPaint) state.colorMode = 'design';
+    else if (!hasPaint && state.colorMode === 'design') state.colorMode = 'realistic';
+    setColorMode(state.colorMode);
     if (viewer) viewer.setSectionMarker(state.selection.s);
     timeline.setSequence(phases, total);
     renderTop();
@@ -123,10 +133,11 @@ async function recompute(patch = {}, { park = false } = {}) {
   }
 }
 
-function buildTubeMesh(tube, stations, sampler, options) {
+function buildTubeMesh(tube, stations, sampler, options, paint = null, seam = null) {
   const rOut0 = tube.OD / 2;
   viewer.buildTube({
     s: stations, ringSegments: 48, seamAngle: options.seamAngle ?? null, seamType: options.seamType ?? null,
+    paint, seamPaint: seam?.angle != null ? { name: seam.name || 'Cordón de soldadura', color: seam.color ?? null } : null,
     sampleVertex: (s, phi) => {
       const f = sampler.at(s, phi); // el muestreador reutiliza su objeto: se copian los campos
       return { rOut0, rIn0: rOut0 - f.t0, dOut: f.dOut, dIn: f.dIn,
@@ -202,7 +213,7 @@ function buildCtx() {
   return {
     tube: D?.tube ?? null, lra: D?.lra ?? null, plan: D?.plan ?? null, analysis: D?.analysis ?? null,
     sampler: D?.sampler ?? null, cost: D?.cost ?? null, material: D?.material ?? null, machine: D?.plan.machine ?? null,
-    options: state.options, costInputs: state.costInputs,
+    options: state.options, costInputs: state.costInputs, seam: D?.seam ?? null,
     tooling: state.tooling, mandrelMode: state.mandrelMode, presets, currentPresetId: state.currentPresetId,
     sim: { t: state.t, state: simState },
     selection: state.selection, fileName: state.fileName, importError: state.importError,

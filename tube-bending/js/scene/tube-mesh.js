@@ -1,7 +1,7 @@
 // Dynamic tube mesh: outer and inner surfaces, end annuli and weld seam, deformed per material station by
 // the kinematic poses. Vertex fields are sampled once at build; each frame only positions/normals change.
 import * as THREE from 'three';
-import { colorFor, rangesFromStats, legendFor, FLD_ZONES } from './colormaps.js';
+import { colorFor, rangesFromStats, legendFor, rgbToHex, FLD_ZONES } from './colormaps.js';
 
 const DEG = Math.PI / 180;
 
@@ -55,14 +55,22 @@ export class TubeMesh {
       vertexColors: true, transparent: true, depthWrite: false, metalness: 0.75, roughness: 0.38,
       polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
     });
-    materials.clippable.push(this.weldMaterial, this.laserBeadMaterial, this.hazMaterial);
+    // 'Diseño' mode: the seam as a painted line in the CAD colour (flush with the surface, no bead).
+    this.seamPaintMaterial = new THREE.MeshStandardMaterial({
+      color: 0xdc2d19, metalness: 0.1, roughness: 0.5, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
+    });
+    materials.clippable.push(this.weldMaterial, this.laserBeadMaterial, this.hazMaterial, this.seamPaintMaterial);
     materials.tubeInner.side = THREE.DoubleSide;
     materials.tubeColorInner.side = THREE.DoubleSide;
     this.poses = null;
     this.seamStrips = [];
   }
 
-  build({ s, ringSegments = 48, seamAngle = null, seamType = null, sampleVertex }) {
+  /**
+   * paint: [{ s0, s1, color: [0..1]³, name }] design colours along the material (layout.paint) or null;
+   * seamPaint: { name, color: rgb | null } — the seam line drawn in 'design' mode.
+   */
+  build({ s, ringSegments = 48, seamAngle = null, seamType = null, sampleVertex, paint = null, seamPaint = null }) {
     this.disposeGeometry();
     const N = s.length, M = Math.max(8, ringSegments | 0), R = M + 1;
     this.s = Float64Array.from(s); this.N = N; this.Mseg = M;
@@ -93,6 +101,26 @@ export class TubeMesh {
       }
     }
     this.cache = { rO0, rI0, dO, dI, fT, fThin, fE1, fE2, fZone };
+    // Design colours per station (zone containing s; the stations include every zone boundary through
+    // the wall breakpoints, so a ring on a boundary takes the zone that starts there).
+    this.designCol = null; this.designLegend = null;
+    const zones = (paint || []).filter((z) => z.s1 > z.s0 && Array.isArray(z.color));
+    if (zones.length) {
+      const dc = new Float32Array(N * 3);
+      for (let k = 0; k < N; k++) {
+        const sk = this.s[k];
+        let z = zones.find((q) => sk >= q.s0 - 1e-6 && sk < q.s1 - 1e-6) ?? (sk < zones[0].s0 ? zones[0] : zones[zones.length - 1]);
+        _c.setRGB(z.color[0], z.color[1], z.color[2], THREE.SRGBColorSpace);
+        dc[3 * k] = _c.r; dc[3 * k + 1] = _c.g; dc[3 * k + 2] = _c.b;
+      }
+      this.designCol = dc;
+      const stops = [];
+      for (const z of zones) if (!stops.some((x) => x.label === z.name)) stops.push({ value: z.name, color: rgbToHex(z.color), label: z.name });
+      if (seamPaint && this.seam != null) stops.push({ value: 'seam', color: rgbToHex(seamPaint.color ?? [0.863, 0.176, 0.098]), label: seamPaint.name });
+      this.designLegend = { title: 'Diseño (colores del STEP)', unit: '', categorical: true, stops };
+      if (seamPaint?.color) this.seamPaintMaterial.color.setRGB(seamPaint.color[0], seamPaint.color[1], seamPaint.color[2], THREE.SRGBColorSpace);
+      else this.seamPaintMaterial.color.setHex(0xdc2d19);
+    }
     this.ranges = rangesFromStats({ tMin, tMax, thinAbsMax, e1Max });
     // Formed-state local normals (account for dr/dφ from ovalization / wrinkles).
     const nOy = new Float32Array(NV), nOz = new Float32Array(NV), nIy = new Float32Array(NV), nIz = new Float32Array(NV);
@@ -162,7 +190,7 @@ export class TubeMesh {
     // Weld seam strips along the seam angle: { geometry, profile across (angle offset, height) }.
     // Default (HF/ERW look): 5 mm raised bead. 'laser': ~1.6 mm low bead plus an 8 mm heat-tint band.
     this.seamStrips = [];
-    this.gSeam = null; this.gHaz = null;
+    this.gSeam = null; this.gHaz = null; this.gSeamPaint = null;
     if (this.seam != null) {
       const rRef = Math.max(1, rO0[0]);
       const strip = (prof, colors = null) => {
@@ -205,6 +233,12 @@ export class TubeMesh {
         for (let w = 0; w < W; w++) { const t = -1 + 2 * w / (W - 1); prof.push({ a: t * halfW, h: 0.06 + Math.max(0, 1 - t * t) * Math.min(0.6, 0.012 * rRef) }); }
         this.gSeam = strip(prof);
       }
+      if (this.designCol) {
+        // Painted line, 5 mm wide (visible at full-part zoom), just above the surface.
+        const hw = 2.5 / rRef, prof = [];
+        for (let w = 0; w < 5; w++) prof.push({ a: (-1 + w / 2) * hw, h: 0.04 });
+        this.gSeamPaint = strip(prof);
+      }
     }
 
     const mesh = (g, m, name) => { const o = new THREE.Mesh(g, m); o.name = name; o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; return o; };
@@ -215,9 +249,14 @@ export class TubeMesh {
     this.group.add(this.outer, this.inner, this.caps);
     this.hazMesh = null;
     if (this.gHaz) { this.hazMesh = mesh(this.gHaz, this.hazMaterial, 'weldHeatTint'); this.hazMesh.castShadow = false; this.hazMesh.receiveShadow = false; this.group.add(this.hazMesh); }
+    this.seamMesh = null; this.seamPaintMesh = null;
     if (this.gSeam) {
       this.seamMesh = mesh(this.gSeam, seamType === 'laser' ? this.laserBeadMaterial : this.weldMaterial, 'weldSeam');
       this.seamMesh.castShadow = false; this.group.add(this.seamMesh);
+    }
+    if (this.gSeamPaint) {
+      this.seamPaintMesh = mesh(this.gSeamPaint, this.seamPaintMaterial, 'weldSeamDesign');
+      this.seamPaintMesh.castShadow = false; this.seamPaintMesh.receiveShadow = false; this.group.add(this.seamPaintMesh);
     }
     this.formedFlag = new Int8Array(N).fill(-1);
     this.setColorMode(this.mode);
@@ -227,14 +266,25 @@ export class TubeMesh {
   setColorMode(mode) {
     this.mode = mode;
     if (!this.cache) return;
-    const real = mode === 'realistic';
+    const real = mode === 'realistic', design = mode === 'design' && !!this.designCol;
     if (this.hazMesh) this.hazMesh.visible = real;   // the heat tint would hide the result colours
+    if (this.seamPaintMesh) this.seamPaintMesh.visible = design;
+    if (this.seamMesh) this.seamMesh.visible = !design;
     this.outer.material = real ? this.M.tubeOuter : this.M.tubeColor;
     this.inner.material = real ? this.M.tubeInner : this.M.tubeColorInner;
     this.caps.material = real ? this.M.tubeOuter : this.M.tubeColor;
     if (real) return;
     const { N, Mseg: M, cache: C } = this;
     const NV = N * M;
+    if (design) {
+      // Same colours formed or not: the design zones travel with the material.
+      const col = new Float32Array(NV * 3);
+      for (let k = 0; k < N; k++) for (let j = 0; j < M; j++) col.set(this.designCol.subarray(3 * k, 3 * k + 3), 3 * (k * M + j));
+      this.colF = this.colU = col;
+      this.formedFlag.fill(-1);
+      if (this.lastFormed) this.updateColors(this.lastFormed);
+      return;
+    }
     const colF = new Float32Array(NV * 3), colU = new Float32Array(NV * 3);
     const fields = { t: 0, thinningPct: 0, e1: 0, e2: 0, zone: 'insufficient' };
     const rgb = [0, 0, 0];
@@ -254,6 +304,7 @@ export class TubeMesh {
   }
 
   getLegend(mode) {
+    if (mode === 'design') return this.designLegend ?? { title: 'Diseño', unit: '', stops: [] };
     return legendFor(mode, this.ranges || rangesFromStats({ tMin: 1, tMax: 1, thinAbsMax: 0, e1Max: 0 }));
   }
 
@@ -390,11 +441,11 @@ export class TubeMesh {
   }
 
   disposeGeometry() {
-    for (const g of [this.gOuter, this.gInner, this.gCaps, this.gSeam, this.gHaz]) g?.dispose();
+    for (const g of [this.gOuter, this.gInner, this.gCaps, this.gSeam, this.gHaz, this.gSeamPaint]) g?.dispose();
     this.seamStrips = [];
     this.group.clear();
     this.cache = null; this.poses = null; this.lastFormed = null;
   }
 
-  dispose() { this.disposeGeometry(); for (const m of [this.weldMaterial, this.laserBeadMaterial, this.hazMaterial]) m.dispose(); }
+  dispose() { this.disposeGeometry(); for (const m of [this.weldMaterial, this.laserBeadMaterial, this.hazMaterial, this.seamPaintMaterial]) m.dispose(); }
 }

@@ -5,8 +5,10 @@ import { h, svg, fmt } from './format.js';
 import { fmtClock } from './timeline.js';
 
 export const COLOR_MODES = [
-  ['realistic', 'Realista'], ['thickness', 'Espesor'], ['thinning', 'Adelgazamiento'], ['majorStrain', 'Deformación mayor'], ['fld', 'FLD'],
+  ['realistic', 'Realista'], ['design', 'Diseño'], ['thickness', 'Espesor'], ['thinning', 'Adelgazamiento'], ['majorStrain', 'Deformación mayor'], ['fld', 'FLD'],
 ];
+/** Modos que dependen de la pieza (ocultos hasta que setModes los habilita). */
+const OPTIONAL_MODES = new Set(['design']);
 export const CAMERAS = [['iso', 'Iso'], ['top', 'Planta'], ['front', 'Frente'], ['head', 'Cabezal'], ['follow', 'Seguir']];
 export const GROUPS = [
   ['machine', 'Máquina'], ['bendDie', 'Dado de doblez'], ['clampDie', 'Mordaza'], ['pressureDie', 'Dado de presión'],
@@ -25,6 +27,7 @@ export function createViewportOverlay(stage, { onColorMode, onCamera, onCutaway,
   const modeBtns = COLOR_MODES.map(([k, label]) => h('button', {
     type: 'button', class: 'vo-seg-btn', dataset: { mode: k }, 'aria-pressed': 'false', onclick: () => onColorMode?.(k),
   }, label));
+  for (const b of modeBtns) if (OPTIONAL_MODES.has(b.dataset.mode)) b.hidden = true;
   const legendEl = h('div', { class: 'vo-legend', hidden: true });
   const left = h('div', { class: 'vo-group vo-left' },
     h('div', { class: 'vo-seg', role: 'group', 'aria-label': 'Modo de color' }, modeBtns), legendEl);
@@ -77,7 +80,7 @@ export function createViewportOverlay(stage, { onColorMode, onCamera, onCutaway,
     if (mode === 'realistic' || !stops.length) { legendEl.hidden = true; return; }
     legendEl.hidden = false;
     legendEl.append(h('div', { class: 'vo-legend-title' }, lg.title, lg.unit ? h('span', { class: 'vo-legend-unit' }, ` (${lg.unit})`) : null));
-    if (mode === 'fld') {
+    if (mode === 'fld' || lg.categorical) {
       legendEl.append(h('div', { class: 'vo-legend-swatches' }, stops.map((s) =>
         h('span', { class: 'vo-sw' }, h('i', { style: { background: s.color } }), s.label ?? fmt(s.value, 0)))));
       return;
@@ -105,6 +108,8 @@ export function createViewportOverlay(stage, { onColorMode, onCamera, onCutaway,
       for (const b of modeBtns) { const on = b.dataset.mode === mode; b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', String(on)); }
       renderLegend(mode, legend);
     },
+    /** Habilita/oculta los modos opcionales: { design: bool }. */
+    setModes(map) { for (const b of modeBtns) if (OPTIONAL_MODES.has(b.dataset.mode)) b.hidden = !map?.[b.dataset.mode]; },
     setCamera(cam) {
       for (const b of camBtns) { const on = b.dataset.camera === cam; b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', String(on)); }
     },

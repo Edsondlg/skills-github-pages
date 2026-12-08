@@ -64,6 +64,28 @@ export function partOptionsCleared(options) {
   return o;
 }
 
+/**
+ * Cordón de soldadura efectivo: el que indicó el usuario (options.seamAngle) o, si no hay, el del STEP
+ * (tube.seam: ángulo de material medido con cada extremo como frente, phiA / phiB).
+ * → { angle: ° | null, type: 'laser' | 'hf' | null, source: 'user' | 'step' | null, name, color }
+ */
+export function effectiveSeam(tube, options, front) {
+  const o = options || {};
+  if (Number.isFinite(o.seamAngle)) return { angle: o.seamAngle, type: o.seamType ?? null, source: 'user', name: null, color: null };
+  const st = tube?.seam;
+  const a = st ? (front === 'B' ? st.phiB : st.phiA) : null;
+  if (!Number.isFinite(a)) return { angle: null, type: null, source: null, name: null, color: null };
+  let deg = Math.round(a * 1000) / 1000 % 360;
+  if (deg <= -180) deg += 360; else if (deg > 180) deg -= 360;
+  return { angle: deg === 0 ? 0 : deg, type: o.seamType ?? (st.laser ? 'laser' : null), source: 'step', name: st.name ?? null, color: st.color ?? null };
+}
+
+/** Opciones con el cordón efectivo (para planificador, mecánica y malla). */
+export function withSeam(options, seam) {
+  if (seam?.angle == null) return options;
+  return setOrDelete({ ...options, seamAngle: seam.angle }, 'seamType', seam.type);
+}
+
 export function presetPatch(preset, state) {
   return {
     text: preset.step, fileName: preset.fileName ?? `${preset.name}.stp`,

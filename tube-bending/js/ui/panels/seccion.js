@@ -25,7 +25,7 @@ function prepare(c) {
   return {
     OD: c.tube.OD, cut: L.cutLength, front: L.frontScrap ?? 0, tail: L.tailScrap ?? 0,
     bends, breakpoints: L.breakpoints ?? [], sampler: c.sampler,
-    mandrel: c.plan.mandrel, seam: c.options?.seamAngle ?? null, strip: null,
+    mandrel: c.plan.mandrel, seam: c.seam?.angle ?? c.options?.seamAngle ?? null, strip: null,
   };
 }
 
