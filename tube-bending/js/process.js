@@ -7,7 +7,7 @@
 // rotary-draw setup guides); each rule is documented where it is applied. They are starting values
 // for a tool design, not a replacement for the tooling supplier's drawing.
 
-import { DEG, lraLength } from './geometry.js';
+import { DEG, lraLength, lraFromTube } from './geometry.js';
 import { MACHINES, pickMachine } from './machines.js';
 import { springback, bendingMoment, recommendTooling } from './mechanics.js';
 
@@ -18,6 +18,7 @@ const MILD_YS = 300;           // MPa: reference yield of the machine wall ratin
 const FEED_SETTLE = 0.3;       // s: carriage settle after each feed
 const ROTATE_SETTLE = 0.2;     // s: collet settle after each rotation
 const MANDREL_RETRACT_TIME = 0.4; // s
+const TRANSFER_TIME = 12;      // s: unload, turn the part end for end and reload (two setups)
 const WALL_SAMPLES = 16;       // midpoint samples for the local wall of a bend
 const SPEED = { ahss: 0.7, ms: 0.5, thinWall: 0.8, thinWallWF: 40 };
 
@@ -63,7 +64,10 @@ function partWallProfile(tube, front, options, warnings, assumptions) {
  *            tooling: imported tooling dims (tb-tooling/1 `dims` + name) → one die stack with the user's
  *                     die CLR, clamp, pressure die and wiper instead of the generated ones,
  *            mandrel: { type: 'none'|'plug'|'ball', balls, diameter, pitch? } → user's mandrel,
- *            colletPdClearance: false → the collet may enter the pressure-die zone (relieved collet) }
+ *            colletPdClearance: false → the collet may enter the pressure-die zone (relieved collet),
+ *            setups: 2 → bends [0, setupSplit) from the front end, then the part is turned end for end and
+ *                    the rest are bent from the other end (last bend first); setupSplit default ⌈n/2⌉,
+ *            cutLength: blank length (mm); the extra over the required material is split between the ends }
  */
 export function planProcess({ tube, lra, material, machine, options = {} }) {
   if (!lra?.bends?.length) throw new Error('La pieza no tiene dobleces: no hay proceso de doblado que planear');
@@ -73,6 +77,12 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   const warnings = [], assumptions = [];
   const front = lra.front === 'B' ? 'B' : 'A';
   const nb = lra.bends.length;
+  // Setups: 1 = all bends from the front end; 2 = bends [0, split) from the front end (collet on the
+  // other end), then the part is turned end for end and bends [split, nb) are made from the other end,
+  // the last one first, held by a clamp (pinza) on the straight before the formed bends.
+  const twoSetups = Number(opts.setups) === 2 && nb >= 2;
+  const split = twoSetups ? Math.min(nb - 1, Math.max(1, Math.round(opts.setupSplit ?? Math.ceil(nb / 2)))) : nb;
+  const inSetup2 = (i) => i >= split;
 
   // ─── 1. Part wall profile and per-bend quantities (part coordinates from the front end) ───
   const wall = partWallProfile(tube, front, opts, warnings, assumptions);
@@ -151,14 +161,18 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // Front scrap: the clamp grips the straight ahead of the tangent (L_i). If the first straight is
   // shorter than the clamp, grip material is added at the front and trimmed after bending.
   // A straight within max(1 mm, 1 %) of the clamp length still grips it (tooling made for the part).
-  const clampOK = feedL.map((L, i) => L >= clampLen[stackOf[i]] - Math.max(1, 0.01 * clampLen[stackOf[i]]));
-  const frontScrap = clampOK[0] ? 0 : Math.max(0, clampLen[stackOf[0]] - feedL[0]);
+  const aheadL = (i) => (inSetup2(i) ? (i === nb - 1 ? tailL : feedL[i + 1]) : feedL[i]);
+  const clampOK = lra.bends.map((b, i) => aheadL(i) >= clampLen[stackOf[i]] - Math.max(1, 0.01 * clampLen[stackOf[i]]));
+  let frontScrap = clampOK[0] ? 0 : Math.max(0, clampLen[stackOf[0]] - feedL[0]);
   // Collet: grip length max(1.5·OD, 40 mm); body OD + 30 mm (jaw and nose wall).
   const collet = { gripLength: Math.max(1.5 * OD, 40), OD: OD + 30 };
   // Tail scrap: at the last bend the collet must grip gripLength of material and keep a safety gap
   // of max(OD, 20 mm) to the tangent point (collet nose clear of bend die / wiper tip).
   const colletSafety = Math.max(OD, 20);
-  let tailNeeded = collet.gripLength + colletSafety;
+  // One setup: the collet grips the tail. Two setups: the collet grips the far end during setup 1 only
+  // (checked below at the bends of setup 1); in setup 2 the tail is the clamped front straight.
+  let tailNeeded = twoSetups ? 0 : collet.gripLength + colletSafety;
+  if (twoSetups && !clampOK[nb - 1]) tailNeeded = clampLen[stackOf[nb - 1]];
   // The collet nose (it engulfs the last gripLength mm of tube) cannot enter the pressure-die zone
   // (the pressure die presses the side of the tube right where the nose would pass): at every bend the
   // material from the tangent to the rear end must cover the pressure die + grip + 10 mm. Machines
@@ -174,7 +188,8 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     for (let i = nb - 1; i >= 0; i--) {
       rest += info[i].dieClr * info[i].angleLoad * DEG;        // arc of bend i (on the die)
       const need = pdLenOf(i) + collet.gripLength + 10;
-      if (need - rest > (pdBind?.short ?? 0)) pdBind = { bend: i, short: need - rest, rest, pd: pdLenOf(i) };
+      if (i < split && need - rest > (pdBind?.short ?? 0)) pdBind = { bend: i, short: need - rest, rest, pd: pdLenOf(i) };
+      if (twoSetups && i === split - 1 && rest < collet.gripLength + colletSafety) tailNeeded = Math.max(tailNeeded, tailL + collet.gripLength + colletSafety - rest);
       if (i > 0) rest += feedL[i];
     }
   }
@@ -189,7 +204,37 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   } else if (pdBind) {
     warnings.push(`La boquilla entra en la zona del dado de presión (${f1(pdBind.pd)} mm) en el doblez ${pdBind.bend + 1}: requiere boquilla con alivio`);
   }
-  const tailScrap = tailL >= tailNeeded ? 0 : tailNeeded - tailL;
+  let tailScrap = tailL >= tailNeeded ? 0 : tailNeeded - tailL;
+
+  // Setup 2: the clamp (pinza) holds the straight between the formed bends of setup 1 and the last bend
+  // of setup 2; the pressure die of setup 2 must fit on that straight in front of the pinza, and the
+  // mandrel rod cannot pass the formed bends behind it.
+  let setup2 = null;
+  if (twoSetups) {
+    const pinzaLen = Math.max(0.8 * OD, 60);
+    const available = info[split].dieClr * info[split].angleLoad * DEG + feedL[split];
+    const pdMin = info[split].dieClr * info[split].angleLoad * DEG + OD;
+    const pd1 = pdLenOf(split);
+    const pd2 = Math.max(pdMin, Math.min(pd1, available - pinzaLen - 10));
+    setup2 = { pinzaLength: pinzaLen, pressureDieLength: pd2, available };
+    assumptions.push(`Dos montajes: dobleces ${Array.from({ length: split }, (_, i) => i + 1).join(', ')} desde el extremo inicial; la pieza se voltea y los dobleces ${Array.from({ length: nb - split }, (_, i) => nb - i).join(', ')} se hacen desde el otro extremo, sujeta con pinza (${f1(pinzaLen)} mm) en la recta de ${f1(feedL[split])} mm`);
+    if (pd2 < pd1 - 0.5) warnings.push(`Montaje 2: el dado de presión de ${f1(pd1)} mm no cabe en la recta disponible (${f1(available)} mm con la pinza); se simula con ${f1(pd2)} mm — use un dado de presión de ≤ ${f1(pd2)} mm en el segundo montaje`);
+    if (available - pinzaLen - 10 < pdMin) warnings.push(`Montaje 2: la recta de ${f1(feedL[split])} mm no alcanza para la pinza y un dado de presión mínimo (${f1(pdMin)} mm)`);
+    warnings.push(`Montaje 2: la varilla del mandril no puede pasar por los dobleces ya formados; los dobleces ${Array.from({ length: nb - split }, (_, i) => nb - i).join(', ')} se doblan sin mandril`);
+  }
+
+  // Blank length given by the user: the extra over the required material is split between both ends
+  // (trim allowance); if it is shorter than required, the required length is kept and reported.
+  if (Number(opts.cutLength) > 0) {
+    const required = frontScrap + feedL.reduce((a, b) => a + b, 0) + info.reduce((a, x) => a + x.dieClr * x.angleLoad * DEG, 0) + tailL + tailScrap;
+    const extra = Number(opts.cutLength) - required;
+    if (extra >= -1e-6) {
+      frontScrap += extra / 2; tailScrap += extra / 2;
+      assumptions.push(`Tubo de corte de ${f1(opts.cutLength)} mm: ${f1(extra)} mm de sobrante repartidos en ambos extremos (${f1(extra / 2)} mm c/u)`);
+    } else {
+      warnings.push(`El tubo de corte de ${f1(opts.cutLength)} mm es más corto que el material requerido (${f1(required)} mm): faltan ${f1(-extra)} mm`);
+    }
+  }
   assumptions.push(`Mordaza: si la recta frontal es menor que la mordaza se agrega material de sujeción al frente (se recorta después); boquilla: sujeción ${f1(collet.gripLength)} mm + ${f1(colletSafety)} mm de holgura al punto de tangencia`);
 
   // ─── 4. Layout in material coordinates (s = 0 at the front end) ───
@@ -369,6 +414,9 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       clrAfter: x.clrAfter, boostPct, bendSpeed: mach.bendSpeed * f, clampOK: clampOK[i], wall: x.t, notes,
       feedLength: feedL[i], feedCompensation: b.L - feedL[i],
       clrDie: x.dieClr, clrCAD: b.clr, clrError: x.clrAfter - b.clr,
+      setup: inSetup2(i) ? 2 : 1,
+      // Setup 2: the mandrel rod cannot pass the bends formed in setup 1 → no mandrel for these bends.
+      ...(inSetup2(i) ? { mandrel: { type: 'none', diameter: 0, balls: 0, pitch: 0, noseProjection: 0, retract: 0, clearance: null } } : {}),
     };
   });
   if (material.family === 'AHSS') assumptions.push(`Velocidad de doblado ×${isMS(material) ? SPEED.ms : SPEED.ahss} por ${isMS(material) ? 'acero martensítico' : 'AHSS'}`);
@@ -387,29 +435,53 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   add('load', -1, mach.loadTime, 'Carga del tubo (entra por el eje sobre el mandril)');
   let level = 0;
   const addReturn = (j) => add('return', j, bends[j].angleLoad / mach.returnSpeed, `Retorno del dado (doblez ${j + 1})`, { angle: bends[j].angleLoad });
-  lra.bends.forEach((b, i) => {
-    const pb = bends[i];
+  // order: bends in the order the machine makes them; feedTo(i): material from the previous bend (or
+  // the front end of the current setup) to the start of bend i, in that setup's direction.
+  const order = twoSetups ? [...Array.from({ length: split }, (_, i) => i), ...Array.from({ length: nb - split }, (_, m) => nb - 1 - m)] : lra.bends.map((_, i) => i);
+  const other = twoSetups ? lraFromTube(tube, { front: front === 'A' ? 'B' : 'A' }) : null;
+  const sB0 = (j) => cutLength - layoutBends[j].s1;   // setup-2 coordinates (from the other end)
+  const sB1 = (j) => cutLength - layoutBends[j].s0;
+  let prev = -1;
+  order.forEach((i, k) => {
+    const pb = bends[i], b = lra.bends[i];
+    const s2 = inSetup2(i), tag = s2 ? 'Montaje 2 · ' : (twoSetups ? 'Montaje 1 · ' : '');
+    if (twoSetups && k === split) {
+      add('unload', -1, mach.unloadTime, 'Montaje 1 · Descarga: la pieza sale de las ranuras (mandril extraído)', { setup: 1 });
+      addReturn(prev);
+      add('transfer', -1, TRANSFER_TIME, 'Volteo: la pieza se gira de extremo a extremo para el montaje 2', {});
+      add('load', -1, mach.loadTime, 'Montaje 2 · Carga: entra por el eje, pinza en la recta central', { setup: 2 });
+      prev = -1;
+    }
     if (pb.stack !== level) {
-      add('stackChange', i, mach.stackChangeTime, `Cambio de nivel de herramental ${level} → ${pb.stack}`, { fromLevel: level, toLevel: pb.stack });
+      add('stackChange', i, mach.stackChangeTime, `${tag}Cambio de nivel de herramental ${level} → ${pb.stack}`, { fromLevel: level, toLevel: pb.stack });
       level = pb.stack;
     }
-    const distance = layoutBends[i].s0 - (i === 0 ? 0 : layoutBends[i - 1].s1);
-    add('feed', i, distance / mach.feedSpeed + FEED_SETTLE, `Avance ${f1(distance)} mm`, { distance });
-    if (i > 0) addReturn(i - 1);
-    if (b.R !== 0) add('rotate', i, Math.abs(b.R) / mach.rotSpeed + ROTATE_SETTLE, `Giro ${signed(b.R)}°`, { angle: b.R });
-    add('clamp', i, mach.clampTime, 'Cierre de mordaza y dado de presión');
-    add('bend', i, pb.angleLoad / pb.bendSpeed, `Doblez ${i + 1}: ${f1(pb.angleLoad)}° (carga)`,
+    const distance = !s2 ? layoutBends[i].s0 - (i === 0 ? 0 : layoutBends[i - 1].s1) : sB0(i) - (prev < 0 ? 0 : sB1(prev));
+    add('feed', i, distance / mach.feedSpeed + FEED_SETTLE, `${tag}Avance ${f1(distance)} mm`, { distance });
+    if (prev >= 0) addReturn(prev);
+    // Setup 2 rotations come from the program read from the other end (its first bend sets the reference).
+    const R = !s2 ? b.R : (prev < 0 ? 0 : other.bends[nb - 1 - i].R);
+    if (R !== 0) add('rotate', i, Math.abs(R) / mach.rotSpeed + ROTATE_SETTLE, `${tag}Giro ${signed(R)}°`, { angle: R });
+    add('clamp', i, mach.clampTime, `${tag}Cierre de mordaza y dado de presión`);
+    add('bend', i, pb.angleLoad / pb.bendSpeed, `${tag}Doblez ${i + 1}: ${f1(pb.angleLoad)}° (carga)`,
       { angleLoad: pb.angleLoad, clr: pb.clrDie, boostPct: pb.boostPct });
-    if (mandrel.type !== 'none') add('mandrelRetract', i, MANDREL_RETRACT_TIME, `Retracción del mandril ${f1(mandrel.retract)} mm`, { distance: mandrel.retract });
-    add('release', i, mach.releaseTime, `Liberación: recuperación elástica a ${f1(b.A)}°`, { angleLoad: pb.angleLoad, angleFinal: b.A });
+    if (mandrel.type !== 'none' && !s2) add('mandrelRetract', i, MANDREL_RETRACT_TIME, `${tag}Retracción del mandril ${f1(mandrel.retract)} mm`, { distance: mandrel.retract });
+    add('release', i, mach.releaseTime, `${tag}Liberación: recuperación elástica a ${f1(b.A)}°`, { angleLoad: pb.angleLoad, angleFinal: b.A });
+    prev = i;
   });
-  add('unload', -1, mach.unloadTime, 'Descarga: la pieza sale de las ranuras y se retira (mandril extraído)');
-  addReturn(nb - 1);
+  add('unload', -1, mach.unloadTime, `${twoSetups ? 'Montaje 2 · ' : ''}Descarga: la pieza sale de las ranuras y se retira (mandril extraído)`, twoSetups ? { setup: 2 } : {});
+  addReturn(prev);
+  // Every phase knows its setup (1 before the transfer, 2 from it on).
+  { let su = 1; for (const ph of phases) { if (ph.type === 'transfer') su = 2; ph.setup = su; } }
   const totalTime = phases.reduce((a, ph) => a + ph.duration, 0);
 
   return {
     machine: mach, stacks, mandrel, collet, bends, layout,
     tooling: tooling ? { name: tooling.name ?? 'Herramental del usuario', custom: true, dims: { ...tooling } } : { custom: false },
+    setups: twoSetups
+      ? [{ id: 1, front, bends: order.slice(0, split), holder: 'collet' },
+        { id: 2, front: front === 'A' ? 'B' : 'A', bends: order.slice(split), holder: 'clamp', ...setup2 }]
+      : [{ id: 1, front, bends: order, holder: 'collet' }],
     sequence: { phases, totalTime },
     options: opts, warnings, assumptions,
   };

@@ -180,9 +180,11 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
   const armFp = hull2([...circlePts(0, 0, L.Rmax * 0.9, 48), [-0.1 * cl, armZ1], [cl * 1.04, armZ1], [cl * 1.04, 0]]);
   add(swing, mesh(slabXZ(armFp, L.yLo - L.armT, L.armT - 0.5, 3), M.paintYellow, { name: 'swingArmPlate' }));
   add(swing, mesh(chamferBoxAt(-0.04 * cl, cl * 1.04, L.yLo - L.armT + 1, L.yHi, L.clampHousingZ0, armZ1, 6), M.paintYellow, { name: 'clampHousing' }));
-  // Black top plate spanning from the spindle to the clamp block.
-  const topFp = hull2([...circlePts(0, 0, L.rSp * 2.3, 32), [0.1 * cl, L.clampHousingZ0 + 4], [cl * 0.95, L.clampHousingZ0 + 4], [cl * 0.95, armZ1 - 6], [0.1 * cl, armZ1 - 6]]);
-  add(swing, mesh(slabXZ(topFp, L.yHi + 1, L.topT - 1, 2), M.blackMachined, { name: 'armTopPlate' }));
+  // Black top plates: a cap over the spindle (inside the groove of the smallest die) and one over the
+  // clamp block. They are not joined across the groove, so the finished part can be lifted out.
+  const capR = Math.max(L.rSp * 1.7, Math.min(L.rSp * 2.3, clrMin - OD / 2 - 12));
+  const clampTopFp = hull2([[0.1 * cl, L.clampHousingZ0 + 4], [cl * 0.95, L.clampHousingZ0 + 4], [cl * 0.95, armZ1 - 6], [0.1 * cl, armZ1 - 6]]);
+  add(swing, mesh(merge([slabXZ(hull2(circlePts(0, 0, capR, 40)), L.yHi + 1, L.topT - 1, 2), slabXZ(clampTopFp, L.yHi + 1, L.topT - 1, 2)]), M.blackMachined, { name: 'armTopPlate' }));
   // Clamp cylinder behind the clamp housing (grey body, black end cap).
   const ccR = Math.min((L.yHi - L.yLo) * 0.3, 0.2 * cl + 12), ccL = 0.9 * OD + 50, ccY = (L.yHi + L.yLo) / 2;
   const cc = new THREE.CylinderGeometry(ccR, ccR, ccL, 40).rotateX(Math.PI / 2).translate(cl / 2, ccY, armZ1 + ccL / 2);
@@ -290,6 +292,8 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
   add(carriage, mesh(merge(rb), M.steelDark, { name: 'carriageBlocks' }));
   const gearbox = add(carriage, mesh(chamferBoxAt(gbX0, gbX1, saddleY1, gbTop, -gbHalf, gbHalf, 10), M.paintOrange, { name: 'gearbox' }));
   add(carriage, mesh(cylX(spR + 14, gbX1 - 2, gbX1 + 14, 0, 0, 48), M.blackMachined, { name: 'spindleFlange' }));
+  // Park position of the collet carriage while a second setup holds the part with the pinza.
+  const parkX = rodRearX + spL + blockL + 80;
   // Rotation servo on a bracket on top of the gearbox, pointing back.
   const mr = Math.max(40, 0.6 * OD + 14), mLen = Math.max(220, 3 * OD + 40);
   const my = gbTop + 22 + 1.1 * mr, mx0 = gbX1 - 30;
@@ -325,6 +329,40 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
   }
   add(nose, mesh(mergeGeometries(slits), M.blackMachined, { name: 'colletSlits', cast: false }), 'collet');
 
+  // ── pinza (second setup): rotary clamp on its own saddle; two half shells (jaws) that open sideways
+  //    (±Z), carried by a bearing ring behind them, over the start of the bends formed in setup 1. The
+  //    ring is a C open toward the upper +Z quadrant so the finished part can leave like in the unload
+  //    (+Z out of the grooves, then up). ──
+  const pinza = new THREE.Group(); pinza.name = 'pinza'; pinza.visible = false;
+  group.add(pinza);
+  const pL = plan?.setups?.[1]?.pinzaLength ?? Math.max(0.8 * OD, 60);
+  const shellR = tubeR + Math.max(18, 0.3 * OD);
+  const pinzaRot = new THREE.Group(); pinzaRot.name = 'pinzaRotation';
+  pinza.add(pinzaRot);
+  const halfShell = (up) => {
+    const prof = [new THREE.Vector2(tubeR + 0.4, -pL / 2), new THREE.Vector2(shellR, -pL / 2), new THREE.Vector2(shellR, pL / 2), new THREE.Vector2(tubeR + 0.4, pL / 2), new THREE.Vector2(tubeR + 0.4, -pL / 2)];
+    // After rotateZ(−90°) a lathe vertex at angle φ lands at (y, z) = (−r·sin φ, r·cos φ): φ ∈ [−π/2, π/2]
+    // is the +Z half.
+    const g = new THREE.LatheGeometry(prof, 32, up ? -Math.PI / 2 : Math.PI / 2, Math.PI);
+    g.rotateZ(-Math.PI / 2); // lathe axis Y → X
+    return g;
+  };
+  const shellUp = new THREE.Group(), shellDn = new THREE.Group();
+  shellUp.add(mesh(halfShell(true), M.blackMachined, { name: 'pinzaJawPlusZ' }));
+  shellDn.add(mesh(halfShell(false), M.blackMachined, { name: 'pinzaJawMinusZ' }));
+  pinzaRot.add(shellUp, shellDn);
+  // Behind the jaws (−X): nothing of the pinza reaches past the jaws toward the pressure die.
+  const postY0 = bedTopY + railH + 22, postX1 = -pL / 2 - 6, postX0 = postX1 - Math.max(24, 0.3 * OD);
+  add(pinza, mesh(merge([
+    chamferBoxAt(postX0 - 10, pL / 2 - 10, postY0, postY0 + 26, -carriageW / 2, carriageW / 2, 4),            // saddle
+    chamferBoxAt(postX0, postX1, postY0 + 26, -shellR + 8, -0.45 * OD, 0.45 * OD, 3),                         // post
+    (() => { // bearing ring: material φ ∈ [55°, 260°] (−Y, −Z, almost to +Y), open toward the upper +Z quadrant
+      const g = new THREE.LatheGeometry([new THREE.Vector2(shellR - 4, postX0), new THREE.Vector2(shellR + 6, postX0), new THREE.Vector2(shellR + 6, postX1), new THREE.Vector2(shellR - 4, postX1), new THREE.Vector2(shellR - 4, postX0)], 48, 55 * Math.PI / 180, 205 * Math.PI / 180);
+      g.rotateZ(-Math.PI / 2); return g;
+    })(),
+  ]), M.paintYellow, { name: 'pinzaFrame' }));
+  add(pinza, mesh(merge([0, 1].flatMap((k) => [-railZ, railZ].map((z) => chamferBoxAt(k ? pL / 2 - 70 : postX0 - 10, k ? pL / 2 - 10 : postX0 + 50, bedTopY + railH - 8, postY0, z - railW / 2 - 12, z + railW / 2 + 12, 2)))), M.steelDark, { name: 'pinzaBlocks' }));
+
   // ── API ──
   let tools = null;
   function mountTools(t) {
@@ -340,8 +378,25 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
     lastState = st;
     const hp = headPlacement(L, st);
     head.position.set(0, hp.y, hp.z);
-    carriage.position.set(Number.isFinite(st.carriageX) ? st.carriageX : -cutLength, 0, 0);
-    rot.rotation.x = (st.colletRotation || 0) * DEG;
+    const clampMode = st.holder === 'clamp';
+    pinza.visible = clampMode;
+    if (clampMode) {
+      // Second setup: the collet carriage waits at the rear, the pinza holds the straight before the
+      // bends formed in setup 1 and turns the part.
+      carriage.position.set(parkX, 0, 0);
+      rot.rotation.x = 0;
+      pinza.position.set(Number.isFinite(st.holderX) ? st.holderX : parkX, 0, 0);
+      // Jaws open sideways by OD + 15 mm (clear of the part as it leaves +Z then up). While open they
+      // sit at a multiple of 180° so they open along the machine ±Z (they are rotationally symmetric).
+      const openK = Math.min(1, Math.max(0, st.holderOpen || 0));
+      const rotDeg = st.colletRotation || 0;
+      pinzaRot.rotation.x = (openK > 0 ? Math.round(rotDeg / 180) * 180 : rotDeg) * DEG;
+      const open = openK * (OD + 15);
+      shellUp.position.set(0, 0, open); shellDn.position.set(0, 0, -open);
+    } else {
+      carriage.position.set(Number.isFinite(st.carriageX) ? st.carriageX : -cutLength, 0, 0);
+      rot.rotation.x = (st.colletRotation || 0) * DEG;
+    }
     // The tube is loaded along the axis and the collet backs off before the part is unloaded, so the
     // collet nose stays on the machine axis.
     nose.position.set(0, 0, 0);

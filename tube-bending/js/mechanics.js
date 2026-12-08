@@ -357,7 +357,7 @@ export function analyzeBends({ tube, lra, plan, material, options = {} }) {
     const angleLoad = pb.angleLoad ?? sb.angleLoad;
     const boostPct = pb.boostPct ?? 0;
     const bm = bendModel({
-      OD, t, clr, angle, angleLoad, material, mandrel: plan?.mandrel, wiper: stack.wiperDie, boostPct,
+      OD, t, clr, angle, angleLoad, material, mandrel: pb.mandrel ?? plan?.mandrel, wiper: stack.wiperDie, boostPct,
       clampDie: stack.clampDie, pressureDie: stack.pressureDie, options,
     });
 

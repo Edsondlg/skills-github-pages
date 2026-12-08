@@ -81,7 +81,11 @@ test('presetPatch: pieza, material, frente, mandril y herramental del proyecto',
   assert.equal(p.front, 'B');
   assert.deepEqual(p.mandrelMode, { type: 'ball', balls: 3, diameter: 70 });
   assert.equal(p.tooling, tooling);
-  assert.deepEqual(p.options, { seamAngle: 5 });
+  // part options (wall, seam, setups, blank length) belong to the previous part and are cleared
+  assert.deepEqual(p.options, {});
+  // the project's own process options are applied (mandrel goes to mandrelMode)
+  const own = presetPatch({ ...preset, options: { ...preset.options, setups: 2, setupSplit: 2, cutLength: 1215, seamAngle: 0 } }, { ...st, options: { boost: 5, wall: 2 } });
+  assert.deepEqual(own.options, { boost: 5, setups: 2, setupSplit: 2, cutLength: 1215, seamAngle: 0 });
   const bare = presetPatch({ id: 'p2', name: 'X', step: 's', options: {} }, st);
   assert.equal(bare.mandrelMode, 'auto');
   assert.equal(bare.tooling, null);
@@ -117,7 +121,7 @@ test('remapTime: misma fase y avance tras recalcular; fuera de rango se acota', 
 });
 
 test('etiquetas: posición en la mitad del arco formado y texto "D1 · 90.0° · CLR 101.6"', () => {
-  assert.equal(bendLabelText(0, 90, 101.6), 'D1 · 90.0° · CLR 101.6');
+  assert.equal(bendLabelText(0, 90, 101.6), 'D1 · 90.0°'); // sin CLR en la animación
   const kin = buildKinematics({ lra, plan, OD: tube.OD });
   const L = plan.layout.cutLength, n = 801;
   const s = Float64Array.from({ length: n }, (_, i) => (i * L) / (n - 1));

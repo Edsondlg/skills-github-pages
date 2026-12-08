@@ -325,6 +325,9 @@ export function buildTools({ OD, plan, layout: L, materials: M, tooling = null }
     clampRod.scale.set(1, 1, rodLen);
     pdOpen.position.z = (tools.pressureDieOpen ?? 0) * L.pdOpenStroke;
     pdTravel.position.x = tools.pressureDieTravel || 0;
+    // Second setup may use a shorter pressure die (plan.setups[1].pressureDieLength): scale about its
+    // front end (the tangent).
+    pdTravel.scale.x = tools.pdLengthScale > 0 ? tools.pdLengthScale : 1;
     // Extracted through the rear before the part is unloaded (kinematics `mandrelOut`).
     mandrelHead.visible = !tools.mandrelOut;
     if (mand.rodGroup) mand.rodGroup.visible = !tools.mandrelOut;

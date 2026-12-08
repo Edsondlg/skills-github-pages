@@ -5,7 +5,7 @@ import { lraFromTube } from '../geometry.js';
 import { planProcess } from '../process.js';
 import { getMaterial } from '../materials.js';
 import { analyzeBends, makeFieldSampler } from '../mechanics.js';
-import { buildKinematics } from '../kinematics.js';
+import { buildProcessKinematics } from '../kinematics-setups.js';
 import { createViewer } from '../scene/viewer.js';
 import { buildStations } from '../scene/tube-mesh.js';
 import { parsePreset, toolingPlanOptions } from '../tooling.js';
@@ -33,7 +33,8 @@ async function init() {
     tube = importStepTube(preset.step, { fileName: preset.fileName });
     lra = lraFromTube(tube, { front: preset.front });
     material = getMaterial(preset.materialId || MATERIAL);
-    options = { seamAngle: 0, ...(tooling ? { tooling: toolingPlanOptions(tooling) } : {}), ...(preset.options.mandrel ? { mandrel: preset.options.mandrel } : {}) };
+    const { mandrel: _m, ...own } = preset.options || {};
+    options = { seamAngle: 0, ...own, ...(tooling ? { tooling: toolingPlanOptions(tooling) } : {}), ...(preset.options.mandrel ? { mandrel: preset.options.mandrel } : {}) };
   } else {
     const text = await (await fetch(`samples/${SAMPLE}.stp`)).text();
     tube = importStepTube(text, { fileName: `${SAMPLE}.stp` });
@@ -45,7 +46,7 @@ async function init() {
   const analysis = analyzeBends({ tube, lra, plan, material, options });
   const sampler = makeFieldSampler({ tube, lra, plan, analysis, material, options });
   const OD = tube.OD;
-  const kin = buildKinematics({ lra, plan, OD });
+  const kin = buildProcessKinematics({ tube, lra, plan, OD });
 
   const viewer = await createViewer($('view'), { quality: QUALITY });
   viewer.setup({ OD, plan, material, tooling });
@@ -56,7 +57,7 @@ async function init() {
   };
   let s = buildStations(plan, OD);
   let poses = new Float32Array(16 * s.length), formed = new Float32Array(s.length);
-  viewer.buildTube({ s, ringSegments: 48, seamAngle: 0, sampleVertex });
+  viewer.buildTube({ s, ringSegments: 48, seamAngle: 0, seamType: options.seamType ?? null, sampleVertex });
   Object.assign(demo, { viewer, kin, plan, tube, lra, analysis, sampler, stations: s, tooling });
 
   const slider = $('time');
@@ -105,7 +106,7 @@ async function init() {
   function perf(N = 2500, n = 100) {
     const L = plan.layout.cutLength;
     const s2 = new Float64Array(N).map((_, i) => L * i / (N - 1));
-    viewer.buildTube({ s: s2, ringSegments: 48, seamAngle: 0, sampleVertex });
+    viewer.buildTube({ s: s2, ringSegments: 48, seamAngle: 0, seamType: options.seamType ?? null, sampleVertex });
     const P = [new Float32Array(16 * N), new Float32Array(16 * N)], F = [new Float32Array(N), new Float32Array(N)];
     kin.posesAt(phaseTime('bend', 1, 0.3), s2, P[0], F[0]); kin.posesAt(phaseTime('bend', 1, 0.7), s2, P[1], F[1]);
     const st = kin.stateAt(demo.t);
@@ -113,7 +114,7 @@ async function init() {
     const t0 = performance.now();
     for (let i = 0; i < n; i++) viewer.setFrame({ poses: P[i & 1], formed: F[i & 1], tools: st });
     const avg = (performance.now() - t0) / n;
-    viewer.buildTube({ s, ringSegments: 48, seamAngle: 0, sampleVertex });
+    viewer.buildTube({ s, ringSegments: 48, seamAngle: 0, seamType: options.seamType ?? null, sampleVertex });
     setTime(demo.t);
     return { N, ringSegments: 48, calls: n, avgMs: +avg.toFixed(3) };
   }

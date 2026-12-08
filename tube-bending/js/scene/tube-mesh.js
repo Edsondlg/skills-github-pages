@@ -49,13 +49,20 @@ export class TubeMesh {
     this.group.name = 'tube';
     this.mode = 'realistic';
     this.weldMaterial = new THREE.MeshStandardMaterial({ color: 0x9a8f80, metalness: 0.85, roughness: 0.6 });
-    materials.clippable.push(this.weldMaterial);
+    // Laser seam: a bright, narrow bead and a heat-tint band (straw → bronze → blue, fading into the tube).
+    this.laserBeadMaterial = new THREE.MeshStandardMaterial({ color: 0xd4cec4, metalness: 0.9, roughness: 0.3 });
+    this.hazMaterial = new THREE.MeshStandardMaterial({
+      vertexColors: true, transparent: true, depthWrite: false, metalness: 0.75, roughness: 0.38,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
+    });
+    materials.clippable.push(this.weldMaterial, this.laserBeadMaterial, this.hazMaterial);
     materials.tubeInner.side = THREE.DoubleSide;
     materials.tubeColorInner.side = THREE.DoubleSide;
     this.poses = null;
+    this.seamStrips = [];
   }
 
-  build({ s, ringSegments = 48, seamAngle = null, sampleVertex }) {
+  build({ s, ringSegments = 48, seamAngle = null, seamType = null, sampleVertex }) {
     this.disposeGeometry();
     const N = s.length, M = Math.max(8, ringSegments | 0), R = M + 1;
     this.s = Float64Array.from(s); this.N = N; this.Mseg = M;
@@ -152,22 +159,52 @@ export class TubeMesh {
     this.gCaps.setAttribute('normal', new THREE.BufferAttribute(capNor, 3).setUsage(THREE.DynamicDrawUsage));
     this.gCaps.setAttribute('color', new THREE.BufferAttribute(capCol, 3));
     this.gCaps.setIndex(capIdx);
-    // Weld seam: 5 vertices across, raised bead.
-    this.gSeam = null;
+    // Weld seam strips along the seam angle: { geometry, profile across (angle offset, height) }.
+    // Default (HF/ERW look): 5 mm raised bead. 'laser': ~1.6 mm low bead plus an 8 mm heat-tint band.
+    this.seamStrips = [];
+    this.gSeam = null; this.gHaz = null;
     if (this.seam != null) {
-      const W = 5, halfW = Math.min(2.5, 0.06 * rO0[0]) / Math.max(1, rO0[0]); // rad
-      const seamIdx = [];
-      for (let k = 0; k < N - 1; k++) for (let w = 0; w < W - 1; w++) {
-        const a = k * W + w, b = (k + 1) * W + w;
-        seamIdx.push(a, b, a + 1, b, b + 1, a + 1);
+      const rRef = Math.max(1, rO0[0]);
+      const strip = (prof, colors = null) => {
+        const W = prof.length, idx = [];
+        for (let k = 0; k < N - 1; k++) for (let w = 0; w < W - 1; w++) {
+          const a = k * W + w, b = (k + 1) * W + w;
+          idx.push(a, b, a + 1, b, b + 1, a + 1);
+        }
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * W * 3), 3).setUsage(THREE.DynamicDrawUsage));
+        g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(N * W * 3), 3).setUsage(THREE.DynamicDrawUsage));
+        if (colors) {
+          const col = new Float32Array(N * W * 4);
+          for (let k = 0; k < N; k++) for (let w = 0; w < W; w++) col.set(colors[w], 4 * (k * W + w));
+          g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+        }
+        g.setIndex(idx);
+        this.seamStrips.push({ g, prof: prof.map((q) => ({ c: Math.cos(q.a), s: Math.sin(q.a), h: q.h })) });
+        return g;
+      };
+      if (seamType === 'laser') {
+        const bead = [];
+        const bw = 0.8 / rRef, bh = Math.min(0.25, 0.006 * rRef);
+        for (let w = 0; w < 5; w++) { const t = -1 + 2 * w / 4; bead.push({ a: t * bw, h: 0.03 + Math.max(0, 1 - t * t) * bh }); }
+        this.gSeam = strip(bead);
+        // Heat tint, symmetric about the bead: [mm from the centre, colour, opacity].
+        const tint = [[0, 0xc8b48a, 0.9], [1.1, 0xb98d4e, 0.85], [1.9, 0x8a5a3c, 0.75], [2.7, 0x5d4a72, 0.6], [3.4, 0x4a6390, 0.45], [4.2, 0x7d8796, 0.2], [5, 0x8a8f96, 0]];
+        const prof = [], cols = [];
+        for (const sgn of [-1, 1]) {
+          const list = sgn < 0 ? tint.slice().reverse() : tint.slice(1);
+          for (const [mm, hex, al] of list) {
+            prof.push({ a: sgn * mm / rRef, h: 0.02 });
+            _c.setHex(hex); cols.push([_c.r, _c.g, _c.b, al]);
+          }
+        }
+        this.gHaz = strip(prof, cols);
+      } else {
+        const W = 5, halfW = Math.min(2.5, 0.06 * rRef) / rRef; // rad
+        const prof = [];
+        for (let w = 0; w < W; w++) { const t = -1 + 2 * w / (W - 1); prof.push({ a: t * halfW, h: 0.06 + Math.max(0, 1 - t * t) * Math.min(0.6, 0.012 * rRef) }); }
+        this.gSeam = strip(prof);
       }
-      const prof = [];
-      for (let w = 0; w < W; w++) { const t = -1 + 2 * w / (W - 1); prof.push({ a: t * halfW, h: 0.06 + Math.max(0, 1 - t * t) * Math.min(0.6, 0.012 * rO0[0]) }); }
-      this.seamProf = prof.map((q) => ({ c: Math.cos(q.a), s: Math.sin(q.a), h: q.h }));
-      this.gSeam = new THREE.BufferGeometry();
-      this.gSeam.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * W * 3), 3).setUsage(THREE.DynamicDrawUsage));
-      this.gSeam.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(N * W * 3), 3).setUsage(THREE.DynamicDrawUsage));
-      this.gSeam.setIndex(seamIdx);
     }
 
     const mesh = (g, m, name) => { const o = new THREE.Mesh(g, m); o.name = name; o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; return o; };
@@ -176,7 +213,12 @@ export class TubeMesh {
     this.inner.castShadow = false;
     this.caps = mesh(this.gCaps, this.M.tubeOuter, 'tubeCaps');
     this.group.add(this.outer, this.inner, this.caps);
-    if (this.gSeam) { this.seamMesh = mesh(this.gSeam, this.weldMaterial, 'weldSeam'); this.seamMesh.castShadow = false; this.group.add(this.seamMesh); }
+    this.hazMesh = null;
+    if (this.gHaz) { this.hazMesh = mesh(this.gHaz, this.hazMaterial, 'weldHeatTint'); this.hazMesh.castShadow = false; this.hazMesh.receiveShadow = false; this.group.add(this.hazMesh); }
+    if (this.gSeam) {
+      this.seamMesh = mesh(this.gSeam, seamType === 'laser' ? this.laserBeadMaterial : this.weldMaterial, 'weldSeam');
+      this.seamMesh.castShadow = false; this.group.add(this.seamMesh);
+    }
     this.formedFlag = new Int8Array(N).fill(-1);
     this.setColorMode(this.mode);
   }
@@ -186,6 +228,7 @@ export class TubeMesh {
     this.mode = mode;
     if (!this.cache) return;
     const real = mode === 'realistic';
+    if (this.hazMesh) this.hazMesh.visible = real;   // the heat tint would hide the result colours
     this.outer.material = real ? this.M.tubeOuter : this.M.tubeColor;
     this.inner.material = real ? this.M.tubeInner : this.M.tubeColorInner;
     this.caps.material = real ? this.M.tubeOuter : this.M.tubeColor;
@@ -293,10 +336,10 @@ export class TubeMesh {
       }
     }
     this.gCaps.attributes.position.needsUpdate = true; this.gCaps.attributes.normal.needsUpdate = true;
-    // Seam bead (follows ring vertex j = 0, which sits at the seam angle).
-    if (this.gSeam) {
-      const sp = this.gSeam.attributes.position.array, sn = this.gSeam.attributes.normal.array;
-      const prof = this.seamProf, W = prof.length;
+    // Seam strips (follow ring vertex j = 0, which sits at the seam angle).
+    for (const { g, prof } of this.seamStrips) {
+      const sp = g.attributes.position.array, sn = g.attributes.normal.array;
+      const W = prof.length;
       const c0 = cosA[0], s0 = sinA[0];
       for (let k = 0; k < N; k++) {
         const o = 16 * k, i = k * M, f = formed ? formed[k] : 0;
@@ -310,7 +353,7 @@ export class TubeMesh {
           sn[w] = m4 * c + m8 * s; sn[w + 1] = m5 * c + m9 * s; sn[w + 2] = m6 * c + m10 * s;
         }
       }
-      this.gSeam.attributes.position.needsUpdate = true; this.gSeam.attributes.normal.needsUpdate = true;
+      g.attributes.position.needsUpdate = true; g.attributes.normal.needsUpdate = true;
     }
     this.updateColors(formed);
   }
@@ -347,10 +390,11 @@ export class TubeMesh {
   }
 
   disposeGeometry() {
-    for (const g of [this.gOuter, this.gInner, this.gCaps, this.gSeam]) g?.dispose();
+    for (const g of [this.gOuter, this.gInner, this.gCaps, this.gSeam, this.gHaz]) g?.dispose();
+    this.seamStrips = [];
     this.group.clear();
     this.cache = null; this.poses = null; this.lastFormed = null;
   }
 
-  dispose() { this.disposeGeometry(); this.weldMaterial.dispose(); }
+  dispose() { this.disposeGeometry(); for (const m of [this.weldMaterial, this.laserBeadMaterial, this.hazMaterial]) m.dispose(); }
 }

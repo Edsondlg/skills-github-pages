@@ -8,7 +8,7 @@ import { analyzeBends, makeFieldSampler } from './mechanics.js';
 import { MATERIALS } from './materials.js';
 import { MACHINES } from './machines.js';
 import { computeCost } from './cost.js';
-import { buildKinematics } from './kinematics.js';
+import { buildProcessKinematics } from './kinematics-setups.js';
 import { createViewer } from './scene/viewer.js';
 import { buildStations } from './scene/tube-mesh.js';
 import { SAMPLES, loadSampleText } from './samples.js';
@@ -16,7 +16,7 @@ import { parseTooling, toolingPlanOptions, parsePreset } from './tooling.js';
 import { h, svg, pill } from './ui/format.js';
 import { createTimeline } from './ui/timeline.js';
 import { createViewportOverlay, GROUPS } from './ui/viewport-overlay.js';
-import { setOrDelete, resolveMaterial, splitOptions, mandrelOption, presetPatch, parkTime, remapTime, nearestStation, bendLabels } from './ui/app-state.js';
+import { setOrDelete, resolveMaterial, splitOptions, mandrelOption, presetPatch, parkTime, remapTime, nearestStation, bendLabels, partOptionsCleared } from './ui/app-state.js';
 import * as pPieza from './ui/panels/pieza.js';
 import * as pProceso from './ui/panels/proceso.js';
 import * as pHerramental from './ui/panels/herramental.js';
@@ -86,7 +86,7 @@ async function recompute(patch = {}, { park = false } = {}) {
     const analysis = analyzeBends({ tube, lra, plan, material, options: mechanicsOptions });
     const sampler = makeFieldSampler({ tube, lra, plan, analysis, material, options: mechanicsOptions });
     const cost = computeCost({ tube, plan, material, machine: plan.machine, analysis, inputs: next.costInputs });
-    const kin = buildKinematics({ lra, plan, OD: tube.OD });
+    const kin = buildProcessKinematics({ tube, lra, plan, OD: tube.OD });
     setProgress(0.65); await nextFrame(); if (id !== runId) return false;
 
     const stations = buildStations(plan, tube.OD);
@@ -126,7 +126,7 @@ async function recompute(patch = {}, { park = false } = {}) {
 function buildTubeMesh(tube, stations, sampler, options) {
   const rOut0 = tube.OD / 2;
   viewer.buildTube({
-    s: stations, ringSegments: 48, seamAngle: options.seamAngle ?? null,
+    s: stations, ringSegments: 48, seamAngle: options.seamAngle ?? null, seamType: options.seamType ?? null,
     sampleVertex: (s, phi) => {
       const f = sampler.at(s, phi); // el muestreador reutiliza su objeto: se copian los campos
       return { rOut0, rIn0: rOut0 - f.t0, dOut: f.dOut, dIn: f.dIn,
@@ -158,7 +158,7 @@ const actions = {
     let text;
     try { text = await file.text(); } catch (err) { return fail(`No se pudo leer el archivo ${file.name}: ${err.message}`); }
     // Un archivo nuevo: se conserva el material; el espesor manual era de la pieza anterior.
-    return recompute({ text, fileName: file.name, currentSampleId: null, currentPresetId: null, options: setOrDelete(state.options, 'wall', null) }, { park: true });
+    return recompute({ text, fileName: file.name, currentSampleId: null, currentPresetId: null, options: partOptionsCleared(state.options) }, { park: true });
   },
   async loadSample(id) {
     const sample = SAMPLES.find((s) => s.id === id);
@@ -168,7 +168,7 @@ const actions = {
     return recompute({
       text, fileName: sample.file, currentSampleId: sample.id, currentPresetId: null,
       materialId: sample.materialId ?? state.materialId, materialOverrides: sample.materialId && sample.materialId !== state.materialId ? {} : state.materialOverrides,
-      options: setOrDelete(state.options, 'wall', null),
+      options: partOptionsCleared(state.options),
     }, { park: true });
   },
   setFront(f) { return recompute({ front: f === 'B' ? 'B' : 'A' }); },

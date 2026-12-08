@@ -56,6 +56,14 @@ export function mandrelText(m) {
  * interpretado por parseTooling o null): pieza (texto STEP), material, frente, mandril y herramental.
  * Se conservan las demás opciones del usuario salvo el espesor manual (era de la pieza anterior).
  */
+/** Opciones que pertenecen a una pieza/proyecto: no pasan a la siguiente pieza que se cargue. */
+export const PART_OPTION_KEYS = ['wall', 'setups', 'setupSplit', 'cutLength', 'seamAngle', 'seamType'];
+export function partOptionsCleared(options) {
+  let o = options;
+  for (const k of PART_OPTION_KEYS) o = setOrDelete(o, k, null);
+  return o;
+}
+
 export function presetPatch(preset, state) {
   return {
     text: preset.step, fileName: preset.fileName ?? `${preset.name}.stp`,
@@ -65,7 +73,8 @@ export function presetPatch(preset, state) {
     front: preset.front === 'B' ? 'B' : 'A',
     mandrelMode: mandrelOption(preset.options?.mandrel) ? { ...mandrelOption(preset.options.mandrel) } : 'auto',
     tooling: preset.tooling ?? null,
-    options: setOrDelete(state.options, 'wall', null),
+    // The project's own process options (setups, blank length, seam…); the mandrel goes to mandrelMode.
+    options: (() => { const { mandrel: _m, ...own } = preset.options || {}; return { ...partOptionsCleared(state.options), ...own }; })(),
   };
 }
 
@@ -111,8 +120,8 @@ export function nearestStation(stations, s) {
 }
 
 /** Texto de la etiqueta de un doblez: "D1 · 90.0° · CLR 101.6". */
-export function bendLabelText(i, angle, clr) {
-  return `D${i + 1} · ${fmt(angle, 1)}° · CLR ${fmt(clr, 1)}`;
+export function bendLabelText(i, angle) {
+  return `D${i + 1} · ${fmt(angle, 1)}°`;
 }
 
 /**
@@ -125,7 +134,7 @@ export function bendLabels(midIdx, poses, formed, lraBends) {
     const m = midIdx[j];
     if (!(formed[m] > 0)) continue;
     const o = 16 * m;
-    out.push({ position: [poses[o + 12], poses[o + 13], poses[o + 14]], text: bendLabelText(j, lraBends[j].A, lraBends[j].clr) });
+    out.push({ position: [poses[o + 12], poses[o + 13], poses[o + 14]], text: bendLabelText(j, lraBends[j].A) });
   }
   return out;
 }

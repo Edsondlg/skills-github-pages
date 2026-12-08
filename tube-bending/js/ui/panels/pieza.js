@@ -140,6 +140,9 @@ export function mount(el, ctx) {
     seamInput.removeAttribute('aria-invalid');
     cur.actions?.setOption?.('seamAngle', v);
   });
+  const seamType = h('select', { id: 'pieza-seam-type', class: 'pp-select pp-select-sm' },
+    h('option', { value: '' }, 'Alta frecuencia'), h('option', { value: 'laser' }, 'Láser'));
+  seamType.addEventListener('change', () => cur.actions?.setOption?.('seamType', seamType.value || null));
   const cfgCard = h('section', { class: 'pnl-card' },
     h('header', { class: 'pnl-card-head' }, h('h3', null, 'Preparación')),
     h('div', { class: 'pp-field' },
@@ -150,6 +153,9 @@ export function mount(el, ctx) {
     h('div', { class: 'pp-field' },
       h('label', { for: 'pieza-seam' }, 'Cordón de soldadura', h('span', { class: 'pnl-muted' }, ' ° · opcional')),
       seamInput),
+    h('div', { class: 'pp-field' },
+      h('label', { for: 'pieza-seam-type' }, 'Tipo de soldadura'),
+      seamType),
     h('p', { class: 'pnl-note' }, 'Ángulo de material φ del cordón: 0° = +Y de la máquina al cargar, 90° = +Z (extradós del primer doblez). Vacío = sin cordón (tubo sin costura).'));
 
   // ── LRA ───────────────────────────────────────────────────────────────────────────────────
@@ -278,6 +284,8 @@ export function mount(el, ctx) {
     syncValue(wallInput, cur.options?.wall ?? null);
     if (needWall && cur.options?.wall == null) wallInput.setAttribute('aria-invalid', 'true');
     syncValue(seamInput, cur.options?.seamAngle ?? null);
+    if (document.activeElement !== seamType) seamType.value = cur.options?.seamType === 'laser' ? 'laser' : '';
+    seamType.disabled = cur.options?.seamAngle == null;
   }
 
   function renderTables() {

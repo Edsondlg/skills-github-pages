@@ -9,7 +9,7 @@ must import nothing from the DOM or three.js so they run under `node --test`.
 STEP text ──parseStep──▶ parsed ──extractTube──▶ TubeModel ──lraFromTube──▶ LRA
 TubeModel + LRA + material + machine ──planProcess──▶ plan (tools, layout, sequence)
 plan + … ──analyzeBends──▶ analysis ──makeFieldSampler──▶ sampler
-plan ──buildKinematics──▶ kin (stateAt, posesAt)
+plan ──buildProcessKinematics──▶ kin (stateAt, posesAt)   // one setup: buildKinematics; two: kinematics-setups.js
 kin + sampler ──app glue──▶ viewer (dumb renderer)
 ```
 
@@ -103,6 +103,14 @@ Phase types, in order per bend i (zero-duration phases may be omitted):
 | `release` | `{ angleLoad, angleFinal }` | clamp & pressure die open; springback: bend relaxes angleLoad → angleFinal with radius clr·angleLoad/angleFinal, rear end and tangent fixed |
 | `return` | `{ angle }` | die (with open clamp) rotates back angleLoad → 0; pressure die and mandrel return |
 | `unload` | `{}` | (once, last) finished part lifts +Y |
+| `transfer` | `{}` | (two setups only, between the setup-1 `unload` and the setup-2 `load`) the part is turned end for end in the air |
+
+Two setups (`options.setups = 2`, `options.setupSplit = k`): bends `0..k−1` are made from the front end
+held by the collet; the part is turned and bends `nb−1 … k` are made from the other end, held by a pinza
+on the straight before the formed bends (no mandrel in setup 2). Every phase carries `setup` (1|2) and the
+labels start with "Montaje 1 · " / "Montaje 2 · ". `plan.setups = [{ id, front, bends, holder: 'collet'|'clamp',
+pinzaLength?, pressureDieLength?, available? }]` (one entry for a single setup). `options.cutLength` fixes the
+blank length; the extra over the required material is split equally between both ends.
 
 Kinematic composition (pose M(s) of station s): at load M(s) = translate(−s, 0, 0); each phase
 left-multiplies: feed d → T(d,0,0); rotate α → RotX(α); bend θ on [s0, s0+clr·θ] with
@@ -160,7 +168,7 @@ planProcess({ tube, lra, material, machine, options }) → plan = {
 ```js
 const viewer = await createViewer(containerEl, { quality: 'high'|'medium' })
 viewer.setup({ OD, plan, material })                       // builds machine + tools sized from plan
-viewer.buildTube({ s: Float64Array, ringSegments, seamAngle, sampleVertex: (s, phiDeg) => ({ rOut0, rIn0, dOut, dIn, fields: { t, thinningPct, e1, e2, zone } }) })
+viewer.buildTube({ s: Float64Array, ringSegments, seamAngle, seamType /*null|'laser'*/, sampleVertex: (s, phiDeg) => ({ rOut0, rIn0, dOut, dIn, fields: { t, thinningPct, e1, e2, zone } }) })
 viewer.setFrame({ poses: Float32Array /*16·N column-major*/, formed: Float32Array /*N, 0..1*/, tools: ToolState })
 viewer.setVisible(group, bool) // 'machine'|'bendDie'|'clampDie'|'pressureDie'|'wiperDie'|'mandrel'|'collet'|'tube'|'labels'|'floor'
 viewer.setColorMode(mode)      // 'realistic'|'thickness'|'thinning'|'majorStrain'|'fld'
@@ -170,6 +178,8 @@ viewer.setLabels([{ position: [x,y,z], text }]); viewer.setSectionMarker(s|null)
 viewer.onPick(cb /*({ s, phi, point })*/); viewer.getMachineVolumes() → [{ name, min:[..], max:[..] }]
 viewer.resize(); viewer.dispose()
 ToolState = { dieAngle, clampOpen /*0 closed..1 open*/, pressureDieOpen, pressureDieTravel, mandrelOffset,
-              carriageX, colletRotation, headY, activeStack, loadOffsetY }
+              carriageX, colletRotation, headY, activeStack, loadOffsetY,
+              setup, holder /*'collet'|'clamp'*/, holderX, holderOpen, mandrelOut, pdLengthScale }
 ```
-Kinematics (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.
+Kinematics (`js/kinematics-setups.js`): `buildProcessKinematics({ tube, lra, plan, OD })` — same interface, plus
+`transfer: { start, end }` and `roll` (ψ, deg) with two setups. Single setup (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.
