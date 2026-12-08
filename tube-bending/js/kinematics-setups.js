@@ -1,6 +1,9 @@
 // Machine kinematics for a process in two setups (plan.setups): setup 1 bends from the front end with
 // the collet on the far end; the part is then turned end for end ('transfer') and setup 2 bends from
 // the other end, held by a clamp (pinza) on the straight before the bends formed in setup 1.
+// Without turning the part (setups[1].mode 'regrip') the tube never leaves the machine axis: one engine
+// runs every bend in program order and only the holder changes ('regrip': collet out, collet extension
+// in), see buildRegrip.
 // Same interface as buildKinematics (stateAt, posesAt, centerlineAt, interference, duration), so the app
 // uses it transparently; a one-setup plan is passed straight to buildKinematics.
 //
@@ -24,7 +27,7 @@ export function buildProcessKinematics(args) {
   // the formed part highest — every machine body (bed, head housing, pressure-die pedestal, carriage)
   // lies below the tube axis. The plan's phases are updated in place so the sequence table matches.
   const { plan } = args;
-  const build = () => (plan.setups?.length >= 2 ? buildTwoSetups(args) : buildKinematics(args));
+  const build = () => (plan.setups?.length >= 2 ? (plan.setups[1].mode === 'regrip' ? buildRegrip(args) : buildTwoSetups(args)) : buildKinematics(args));
   const sArr = Float64Array.from({ length: 160 }, (_, i) => (i / 159) * plan.layout.cutLength);
   const P = new Float64Array(16 * sArr.length);
   const minY = (kin, ph) => {
@@ -43,6 +46,41 @@ export function buildProcessKinematics(args) {
     ph.label = ph.label.replace(/Giro [+-]?\d+(\.\d+)?°/, `Giro ${ph.params.angle >= 0 ? '+' : ''}${ph.params.angle.toFixed(1)}°`);
   }
   return build();
+}
+
+// Two setups without turning the part: the tube poses are those of one setup (buildKinematics over the
+// whole sequence; 'regrip' moves no tube); the state adds the holder. During 'regrip' the collet backs off
+// the tube end and the carriage withdraws until the extension (quill, length quillLength + quillGrip
+// from the carriage) is behind the tube end, then moves in so the inner grip enters quillGrip mm into the
+// tail. In setup 2 the carriage rides quillLength behind the tube end (carriageX = tube end − quillLength).
+function buildRegrip({ lra, plan, OD }) {
+  const e = buildKinematics({ lra, plan, OD });
+  const ph = plan.sequence.phases;
+  const iR = ph.findIndex((p) => p.type === 'regrip');
+  const s2 = plan.setups[1];
+  const Lq = s2.quillLength, gq = s2.quillGrip;
+  const backoff = (plan.collet?.gripLength ?? 1.5 * OD) + 10;
+  const tR0 = ph[iR].start, tR1 = tR0 + ph[iR].duration;
+  const quill = { quillLength: Lq, quillGrip: gq };
+  function stateAt(t) {
+    const st = e.stateAt(t);
+    if (t < tR0) return { ...st, setup: 1, holder: 'collet', holderOpen: 0, pdLengthScale: 1 };
+    const xe = st.carriageX; // tube end (the one-setup engine keeps the carriage at the tube end)
+    if (t < tR1) {
+      const p = (t - tR0) / (tR1 - tR0);
+      if (p < 0.5) {
+        // collet opens and backs off its grip, then the carriage withdraws behind the extension's reach
+        const a = smoothstep(Math.min(1, p / 0.2)), b = smoothstep(Math.max(0, (p - 0.2) / 0.3));
+        const x0 = xe - backoff * a, x1 = xe - Lq - gq;
+        return { ...st, setup: 2, holder: 'collet', holderOpen: a, carriageX: x0 + (x1 - x0) * b, pdLengthScale: 1 };
+      }
+      const b = smoothstep(Math.min(1, (p - 0.5) / 0.35));
+      return { ...st, ...quill, setup: 2, holder: 'quill', holderOpen: p < 0.85 ? 1 : 1 - (p - 0.85) / 0.15, carriageX: xe - Lq - gq * (1 - b), pdLengthScale: 1 };
+    }
+    const open = st.phase === 'unload' ? Math.min(1, st.progress / 0.15) : st.phaseIndex === ph.length - 1 && ph[ph.length - 1].type === 'return' ? 1 : 0;
+    return { ...st, ...quill, setup: 2, holder: 'quill', holderOpen: open, carriageX: xe - Lq, pdLengthScale: 1 };
+  }
+  return { ...e, stateAt, setups: 2, regrip: { start: tR0, end: tR1 } };
 }
 
 function buildTwoSetups({ tube, lra, plan, OD }) {

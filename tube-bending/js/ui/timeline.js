@@ -9,6 +9,7 @@ export const SPEEDS = [0.25, 0.5, 1, 2, 4];
 const TYPE_LABEL = {
   load: 'Carga', stackChange: 'Cambio de nivel', feed: 'Avance', rotate: 'Giro', clamp: 'Cierre',
   bend: 'Doblez', mandrelRetract: 'Retracción del mandril', release: 'Liberación', return: 'Retorno', unload: 'Descarga',
+  transfer: 'Volteo', regrip: 'Cambio de sujeción',
 };
 const EPS = 1e-6;
 

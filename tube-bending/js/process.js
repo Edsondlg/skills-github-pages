@@ -19,6 +19,7 @@ const FEED_SETTLE = 0.3;       // s: carriage settle after each feed
 const ROTATE_SETTLE = 0.2;     // s: collet settle after each rotation
 const MANDREL_RETRACT_TIME = 0.4; // s
 const TRANSFER_TIME = 12;      // s: unload, turn the part end for end and reload (two setups)
+const REGRIP_TIME = 10;        // s: collet out, collet extension in (two setups without turning the part)
 const WALL_SAMPLES = 16;       // midpoint samples for the local wall of a bend
 const SPEED = { ahss: 0.7, ms: 0.5, thinWall: 0.8, thinWallWF: 40 };
 
@@ -78,6 +79,9 @@ function partWallProfile(tube, front, options, warnings, assumptions) {
  *            colletPdClearance: false → the collet may enter the pressure-die zone (relieved collet),
  *            setups: 2 → bends [0, setupSplit) from the front end, then the part is turned end for end and
  *                    the rest are bent from the other end (last bend first); setupSplit default ⌈n/2⌉,
+ *            setupMode: 'flip' (default, as above) | 'regrip' → the part is not turned: the bends of setup 1
+ *                    stay in front of the head and the rest are made in program order after the collet is
+ *                    exchanged for a collet extension that grips the tail from inside,
  *            cutLength: blank length (mm); the extra over the required material is split between the ends }
  */
 export function planProcess({ tube, lra, material, machine, options = {} }) {
@@ -94,6 +98,12 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   const twoSetups = Number(opts.setups) === 2 && nb >= 2;
   const split = twoSetups ? Math.min(nb - 1, Math.max(1, Math.round(opts.setupSplit ?? Math.ceil(nb / 2)))) : nb;
   const inSetup2 = (i) => i >= split;
+  // Setup 2 without turning the part (setupMode 'regrip'): the front end stays in front, so the bends of
+  // setup 1 stay out in front of the head while the rest are made in program order. The collet on the
+  // far end is exchanged for a collet extension (quill) that grips the tail from inside and fits within
+  // the grooves of the pressure die and wiper, so a short tail can be held up to the last bend.
+  const regrip = twoSetups && opts.setupMode === 'regrip';
+  const flip = twoSetups && !regrip;
 
   // ─── 1. Part wall profile and per-bend quantities (part coordinates from the front end) ───
   // With a development (straight blank) in the STEP, the wall comes from the blank: it is the material
@@ -194,7 +204,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // Front scrap: the clamp grips the straight ahead of the tangent (L_i). If the first straight is
   // shorter than the clamp, grip material is added at the front and trimmed after bending.
   // A straight within max(1 mm, 1 %) of the clamp length still grips it (tooling made for the part).
-  const aheadL = (i) => (inSetup2(i) ? (i === nb - 1 ? tailL : feedL[i + 1]) : feedL[i]);
+  const aheadL = (i) => (flip && inSetup2(i) ? (i === nb - 1 ? tailL : feedL[i + 1]) : feedL[i]);
   const clampOK = lra.bends.map((b, i) => aheadL(i) >= clampLen[stackOf[i]] - Math.max(1, 0.01 * clampLen[stackOf[i]]));
   let frontScrap = clampOK[0] ? 0 : Math.max(0, clampLen[stackOf[0]] - feedL[0]);
   // Collet: grip length max(1.5·OD, 40 mm); body OD + 30 mm (jaw and nose wall).
@@ -205,7 +215,10 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // One setup: the collet grips the tail. Two setups: the collet grips the far end during setup 1 only
   // (checked below at the bends of setup 1); in setup 2 the tail is the clamped front straight.
   let tailNeeded = twoSetups ? 0 : collet.gripLength + colletSafety;
-  if (twoSetups && !clampOK[nb - 1]) tailNeeded = clampLen[stackOf[nb - 1]];
+  if (flip && !clampOK[nb - 1]) tailNeeded = clampLen[stackOf[nb - 1]];
+  // Regrip: the extension grips quillGrip mm inside the tail, behind the last bend with 10 mm to spare.
+  const quillGrip = Math.max(0.6 * OD, 40);
+  if (regrip) tailNeeded = Math.max(tailNeeded, quillGrip + 10);
   // The collet nose (it engulfs the last gripLength mm of tube) cannot enter the pressure-die zone
   // (the pressure die presses the side of the tube right where the nose would pass): at every bend the
   // material from the tangent to the rear end must cover the pressure die + grip + 10 mm. Machines
@@ -243,7 +256,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   // of setup 2; the pressure die of setup 2 must fit on that straight in front of the pinza, and the
   // mandrel rod cannot pass the formed bends behind it.
   let setup2 = null;
-  if (twoSetups) {
+  if (flip) {
     const pinzaLen = Math.max(0.8 * OD, 60);
     const available = info[split].dieClr * info[split].angleLoad * DEG + feedL[split];
     const pdMin = info[split].dieClr * info[split].angleLoad * DEG + OD;
@@ -377,6 +390,26 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     };
   });
 
+  // Regrip setup 2: the collet extension (quill, Ø < OD, inside the grooves) keeps the collet carriage
+  // behind the pressure die and wiper at every bend of setup 2: its length covers the largest rear
+  // tooling zone (pressure die minus the wrapped arc at the end of the bend, wiper and its holder) minus
+  // the tail left behind the tangent, + 20 mm.
+  if (regrip) {
+    const idx2 = lra.bends.map((_, i) => i).filter(inSetup2);
+    const zoneOf = (i) => {
+      const st = stacks[stackOf[i]];
+      const wiper = tooling ? (Number(tooling.wiperHolderLength) > 0 ? Number(tooling.wiperHolderLength) : 1.15 * (Number(tooling.wiperLength) || 0))
+        : st.wiperDie.required ? 1.15 * st.wiperDie.length : 0;
+      return Math.max(st.pressureDie.length - (layoutBends[i].s1 - layoutBends[i].s0), wiper, st.bendDie.outerR);
+    };
+    const quillLength = Math.max(2 * OD, ...idx2.map((i) => zoneOf(i) + 20 - (cutLength - layoutBends[i].s1)));
+    const last = idx2[idx2.length - 1];
+    setup2 = { mode: 'regrip', quillLength, quillGrip, quillOD: OD - 3 };
+    const list = (a) => a.map((i) => i + 1).join(', ');
+    assumptions.push(`Dos montajes sin voltear la pieza: dobleces ${list(lra.bends.map((_, i) => i).filter((i) => !inSetup2(i)))} con la boquilla en el extremo final; los dobleces ya formados quedan al frente (fuera de la máquina) y los dobleces ${list(idx2)} se hacen en el orden del programa`);
+    assumptions.push(`Montaje 2: la boquilla se cambia por una extensión de ${f1(quillLength)} mm (Ø${f1(OD - 3)} mm, cabe en las ranuras del dado de presión y del limpiador) con pinza interior que sujeta ${f1(quillGrip)} mm dentro de la cola; en el doblez ${last + 1} quedan ${f1(cutLength - layoutBends[last].s0)} mm de tubo detrás de la tangencia`);
+  }
+
   // ─── 6. Mandrel: worst case recommendation over all bends ───
   let worst = info[0].rec;
   for (const { rec } of info) {
@@ -478,8 +511,8 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
       feedLength: feedL[i], feedCompensation: b.L - feedL[i],
       clrDie: x.dieClr, clrCAD: b.clr, clrError: x.clrAfter - b.clr,
       setup: inSetup2(i) ? 2 : 1,
-      // Setup 2: the mandrel rod cannot pass the bends formed in setup 1 → no mandrel for these bends.
-      ...(inSetup2(i) ? { mandrel: { type: 'none', diameter: 0, balls: 0, pitch: 0, noseProjection: 0, retract: 0, clearance: null } } : {}),
+      // Turned part: the mandrel rod cannot pass the bends formed in setup 1 → no mandrel for these bends.
+      ...(flip && inSetup2(i) ? { mandrel: { type: 'none', diameter: 0, balls: 0, pitch: 0, noseProjection: 0, retract: 0, clearance: null } } : {}),
     };
   });
   if (material.family === 'AHSS') assumptions.push(`Velocidad de doblado ×${isMS(material) ? SPEED.ms : SPEED.ahss} por ${isMS(material) ? 'acero martensítico' : 'AHSS'}`);
@@ -500,15 +533,18 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   const addReturn = (j) => add('return', j, bends[j].angleLoad / mach.returnSpeed, `Retorno del dado (doblez ${j + 1})`, { angle: bends[j].angleLoad });
   // order: bends in the order the machine makes them; feedTo(i): material from the previous bend (or
   // the front end of the current setup) to the start of bend i, in that setup's direction.
-  const order = twoSetups ? [...Array.from({ length: split }, (_, i) => i), ...Array.from({ length: nb - split }, (_, m) => nb - 1 - m)] : lra.bends.map((_, i) => i);
-  const other = twoSetups ? lraFromTube(tube, { front: front === 'A' ? 'B' : 'A' }) : null;
+  const order = flip ? [...Array.from({ length: split }, (_, i) => i), ...Array.from({ length: nb - split }, (_, m) => nb - 1 - m)] : lra.bends.map((_, i) => i);
+  const other = flip ? lraFromTube(tube, { front: front === 'A' ? 'B' : 'A' }) : null;
   const sB0 = (j) => cutLength - layoutBends[j].s1;   // setup-2 coordinates (from the other end)
   const sB1 = (j) => cutLength - layoutBends[j].s0;
   let prev = -1;
   order.forEach((i, k) => {
     const pb = bends[i], b = lra.bends[i];
-    const s2 = inSetup2(i), tag = s2 ? 'Montaje 2 · ' : (twoSetups ? 'Montaje 1 · ' : '');
-    if (twoSetups && k === split) {
+    const s2 = flip && inSetup2(i), tag = inSetup2(i) ? 'Montaje 2 · ' : (twoSetups ? 'Montaje 1 · ' : '');
+    if (regrip && k === split) {
+      add('regrip', -1, REGRIP_TIME, `Cambio de sujeción (sin voltear): la boquilla suelta el extremo final y entra la extensión con pinza interior; los dobleces ${Array.from({ length: split }, (_, j) => j + 1).join(', ')} quedan al frente, fuera de la máquina`, {});
+    }
+    if (flip && k === split) {
       add('unload', -1, mach.unloadTime, 'Montaje 1 · Descarga: la pieza sale de las ranuras (mandril extraído)', { setup: 1 });
       addReturn(prev);
       add('transfer', -1, TRANSFER_TIME, 'Volteo: la pieza se gira de extremo a extremo para el montaje 2', {});
@@ -524,7 +560,7 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
     if (prev >= 0) addReturn(prev);
     // Setup 2 rotations come from the program read from the other end (its first bend sets the reference).
     const R = !s2 ? b.R : (prev < 0 ? 0 : other.bends[nb - 1 - i].R);
-    if (R !== 0) add('rotate', i, Math.abs(R) / mach.rotSpeed + ROTATE_SETTLE, `${tag}Giro ${signed(R)}°`, { angle: R });
+    if (Math.abs(R) > 1e-6) add('rotate', i, Math.abs(R) / mach.rotSpeed + ROTATE_SETTLE, `${tag}Giro ${signed(R)}°`, { angle: R });
     add('clamp', i, mach.clampTime, `${tag}Cierre de mordaza y dado de presión`);
     add('bend', i, pb.angleLoad / pb.bendSpeed, `${tag}Doblez ${i + 1}: ${f1(pb.angleLoad)}° (carga)`,
       { angleLoad: pb.angleLoad, clr: pb.clrDie, boostPct: pb.boostPct });
@@ -535,15 +571,18 @@ export function planProcess({ tube, lra, material, machine, options = {} }) {
   add('unload', -1, mach.unloadTime, `${twoSetups ? 'Montaje 2 · ' : ''}Descarga: la pieza sale de las ranuras y se retira (mandril extraído)`, twoSetups ? { setup: 2 } : {});
   addReturn(prev);
   // Every phase knows its setup (1 before the transfer, 2 from it on).
-  { let su = 1; for (const ph of phases) { if (ph.type === 'transfer') su = 2; ph.setup = su; } }
+  { let su = 1; for (const ph of phases) { if (ph.type === 'transfer' || ph.type === 'regrip') su = 2; ph.setup = su; } }
   const totalTime = phases.reduce((a, ph) => a + ph.duration, 0);
 
   return {
     machine: mach, stacks, mandrel, collet, bends, layout,
     tooling: tooling ? { name: tooling.name ?? 'Herramental del usuario', custom: true, dims: { ...tooling } } : { custom: false },
-    setups: twoSetups
+    setups: regrip
       ? [{ id: 1, front, bends: order.slice(0, split), holder: 'collet' },
-        { id: 2, front: front === 'A' ? 'B' : 'A', bends: order.slice(split), holder: 'clamp', ...setup2 }]
+        { id: 2, front, bends: order.slice(split), holder: 'quill', ...setup2 }]
+      : flip
+      ? [{ id: 1, front, bends: order.slice(0, split), holder: 'collet' },
+        { id: 2, front: front === 'A' ? 'B' : 'A', bends: order.slice(split), holder: 'clamp', mode: 'flip', ...setup2 }]
       : [{ id: 1, front, bends: order, holder: 'collet' }],
     sequence: { phases, totalTime },
     options: opts, warnings, assumptions,

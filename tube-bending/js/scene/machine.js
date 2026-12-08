@@ -328,6 +328,19 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
     slits.push(g);
   }
   add(nose, mesh(mergeGeometries(slits), M.blackMachined, { name: 'colletSlits', cast: false }), 'collet');
+  // Collet extension (second setup without turning the part, holder 'quill'): a sleeve of Ø(OD − 3) from
+  // the spindle to the tube end (it runs inside the grooves of the pressure die and wiper) and an inner
+  // grip that enters quillGrip mm into the tail; the carriage then rides quillLength behind the tube end.
+  const quill = new THREE.Group(); quill.name = 'colletExtension'; quill.visible = false;
+  rot.add(quill);
+  const s2 = plan?.setups?.[1];
+  if (s2?.mode === 'regrip') {
+    const qL = s2.quillLength, qG = s2.quillGrip, qR = (s2.quillOD ?? OD - 3) / 2;
+    const tEnd = plan?.layout?.wallAt ? plan.layout.wallAt(cutLength) : 0.1 * OD;
+    const tipR = Math.max(0.3 * OD, OD / 2 - tEnd - 0.8);
+    add(quill, mesh(cylX(qR, -0.3 * grip - 2, qL, 0, 0, 48), M.steel, { name: 'colletExtensionSleeve' }), 'collet');
+    add(quill, mesh(cylX(tipR, qL, qL + qG, 0, 0, 40), M.blackMachined, { name: 'colletExtensionGrip' }), 'collet');
+  }
 
   // ── pinza (second setup): rotary clamp on its own saddle; two half shells (jaws) that open sideways
   //    (±Z), carried by a bearing ring behind them, over the start of the bends formed in setup 1. The
@@ -397,6 +410,9 @@ export function buildMachine({ OD, plan, layout: L, materials: M }) {
       carriage.position.set(Number.isFinite(st.carriageX) ? st.carriageX : -cutLength, 0, 0);
       rot.rotation.x = (st.colletRotation || 0) * DEG;
     }
+    const quillMode = st.holder === 'quill';
+    quill.visible = quillMode;
+    nose.visible = !quillMode;
     // The tube is loaded along the axis and the collet backs off before the part is unloaded, so the
     // collet nose stays on the machine axis.
     nose.position.set(0, 0, 0);

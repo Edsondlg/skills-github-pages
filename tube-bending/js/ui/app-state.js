@@ -57,7 +57,7 @@ export function mandrelText(m) {
  * Se conservan las demás opciones del usuario salvo el espesor manual (era de la pieza anterior).
  */
 /** Opciones que pertenecen a una pieza/proyecto: no pasan a la siguiente pieza que se cargue. */
-export const PART_OPTION_KEYS = ['wall', 'setups', 'setupSplit', 'cutLength', 'seamAngle', 'seamType'];
+export const PART_OPTION_KEYS = ['wall', 'setups', 'setupSplit', 'setupMode', 'cutLength', 'seamAngle', 'seamType'];
 export function partOptionsCleared(options) {
   let o = options;
   for (const k of PART_OPTION_KEYS) o = setOrDelete(o, k, null);

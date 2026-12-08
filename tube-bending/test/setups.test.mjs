@@ -111,3 +111,98 @@ for (const name of ['escape_5_dobleces', 'travesano_calibre_variable', 'soporte_
     for (const f of [0.2, 0.35, 0.5, 0.65, 0.8]) assert.ok(lowest(f) >= floor - 1, `part dips during the transfer (f=${f})`);
   });
 }
+
+// ─── Two setups without turning the part (setupMode 'regrip') ───
+// The front end stays in front: the bends of setup 1 stay ahead of the head while the rest are made in
+// program order; the collet is exchanged for a collet extension (quill) that grips the tail from inside.
+const planR = (name, options = {}) => plan2(name, { setupMode: 'regrip', ...options });
+
+test('planner (regrip): same front end, program order, one holder change, mandrel kept', () => {
+  const { lra, plan } = planR('escape_5_dobleces');
+  const ph = plan.sequence.phases;
+  assert.equal(plan.setups.length, 2);
+  assert.deepEqual(plan.setups.map((s) => s.front), ['A', 'A']);
+  assert.deepEqual(plan.setups[0].bends, [0, 1, 2]);
+  assert.deepEqual(plan.setups[1].bends, [3, 4]);
+  assert.equal(plan.setups[1].holder, 'quill'); assert.equal(plan.setups[1].mode, 'regrip');
+  assert.deepEqual(ph.filter((p) => p.type === 'bend').map((p) => p.bend), [0, 1, 2, 3, 4]);
+  assert.equal(ph.filter((p) => p.type === 'regrip').length, 1);
+  assert.equal(ph.filter((p) => p.type === 'transfer').length, 0);
+  assert.equal(ph.filter((p) => p.type === 'load').length, 1);
+  assert.equal(ph.filter((p) => p.type === 'unload').length, 1);
+  const kR = ph.findIndex((p) => p.type === 'regrip');
+  assert.ok(ph.slice(0, kR).every((p) => p.type !== 'bend' || p.bend < 3));
+  assert.ok(ph.slice(kR).every((p) => p.setup === 2) && ph.slice(0, kR).every((p) => p.setup === 1));
+  for (const p of ph) if (p.type === 'bend') assert.match(p.label, p.bend < 3 ? /^Montaje 1 · / : /^Montaje 2 · /);
+  // the mandrel rod still reaches every bend: nothing formed lies behind the tangent
+  assert.ok(plan.bends.every((b) => b.mandrel === undefined));
+  if (plan.mandrel.type !== 'none') assert.deepEqual(ph.filter((p) => p.type === 'mandrelRetract').map((p) => p.bend), [0, 1, 2, 3, 4]);
+  assert.ok(!plan.warnings.some((w) => /sin mandril|voltea/.test(w)));
+  assert.ok(plan.assumptions.some((a) => /sin voltear/.test(a)));
+  // feeds and rotations are those of the one-setup program
+  const one = planProcess({ tube: load('escape_5_dobleces').tube, lra, material, options: {} });
+  const pick = (p, t) => p.sequence.phases.filter((x) => x.type === t).map((x) => [x.bend, x.params.distance ?? x.params.angle]);
+  assert.deepEqual(pick(plan, 'feed'), pick(one, 'feed'));
+  assert.deepEqual(pick(plan, 'rotate'), pick(one, 'rotate'));
+  for (let k = 1; k < ph.length; k++) assert.ok(Math.abs(ph[k].start - (ph[k - 1].start + ph[k - 1].duration)) < 1e-6);
+});
+
+test('planner (regrip): the collet extension keeps the carriage behind the pressure die and wiper', () => {
+  for (const name of ['escape_5_dobleces', 'travesano_calibre_variable', 'soporte_3d_hsla']) {
+    const { plan } = planR(name);
+    const s2 = plan.setups[1], L = plan.layout;
+    assert.ok(s2.quillLength > 0 && s2.quillGrip > 0 && s2.quillOD < plan.stacks[0].bendDie.grooveR * 2, name);
+    for (const i of s2.bends) {
+      const st = plan.stacks[plan.bends[i].stack], arc = L.bends[i].s1 - L.bends[i].s0;
+      const rear = s2.quillLength + (L.cutLength - L.bends[i].s1);   // carriage → tangent at the end of the bend
+      assert.ok(rear >= st.pressureDie.length - arc + 20 - 1e-6, `${name} D${i + 1}: pressure die`);
+      if (st.wiperDie.required) assert.ok(rear >= 1.15 * st.wiperDie.length + 20 - 1e-6, `${name} D${i + 1}: wiper`);
+    }
+    // the tail holds the inner grip
+    assert.ok(L.cutLength - L.bends[L.bends.length - 1].s1 >= s2.quillGrip + 10 - 1e-6, `${name}: tail`);
+  }
+});
+
+for (const name of ['escape_5_dobleces', 'travesano_calibre_variable']) {
+  test(`kinematics (regrip): ${name} — tube moves as in one setup, holder changes without jumps`, () => {
+    const { tube, lra, plan } = planR(name);
+    const one = planProcess({ tube, lra, material, options: {} });
+    const kin = buildProcessKinematics({ tube, lra, plan, OD: tube.OD });
+    const kin1 = buildProcessKinematics({ tube, lra, plan: one, OD: tube.OD });
+    assert.equal(kin.setups, 2); assert.ok(kin.regrip.end > kin.regrip.start);
+    const L = plan.layout, n = 60;
+    const S = Float64Array.from({ length: n }, (_, i) => (i / (n - 1)) * L.cutLength);
+    // same tube poses as the one-setup process at every bend (the bends of setup 1 stay in front)
+    const bendsOf = (p) => p.sequence.phases.filter((x) => x.type === 'bend');
+    bendsOf(plan).forEach((b, k) => {
+      const b1 = bendsOf(one)[k];
+      assert.equal(b.bend, b1.bend);
+      for (const f of [0.1, 0.5, 1]) {
+        const a = kin.centerlineAt(b.start + f * b.duration, S), c = kin1.centerlineAt(b1.start + f * b1.duration, S);
+        for (let m = 0; m < n; m++) assert.ok(Math.hypot(a[m][0] - c[m][0], a[m][1] - c[m][1], a[m][2] - c[m][2]) < 1e-6, `D${b.bend + 1} s=${S[m].toFixed(0)}`);
+      }
+    });
+    // the tube does not move during the holder change
+    const P0 = kin.centerlineAt(kin.regrip.start, S), P1 = kin.centerlineAt(kin.regrip.end, S);
+    for (let m = 0; m < n; m++) assert.ok(Math.hypot(P0[m][0] - P1[m][0], P0[m][1] - P1[m][1], P0[m][2] - P1[m][2]) < 1e-9);
+    // holder: collet before, extension after; the carriage moves continuously
+    const s2 = plan.setups[1], T = kin.regrip, d = (T.end - T.start);
+    assert.equal(kin.stateAt(T.start - 1e-3).holder, 'collet');
+    assert.equal(kin.stateAt(T.start + 0.3 * d).holder, 'collet');
+    assert.equal(kin.stateAt(T.start + 0.9 * d).holder, 'quill');
+    for (const t of [T.start, T.start + 0.5 * d, T.end]) {
+      assert.ok(Math.abs(kin.stateAt(t - 1e-6).carriageX - kin.stateAt(t + 1e-6).carriageX) < 0.5, `carriage jump at t=${t.toFixed(2)}`);
+    }
+    // in setup 2 the carriage rides quillLength behind the tube end and behind the closed pressure die
+    const pd = plan.stacks[0].pressureDie.length;
+    for (const b of bendsOf(plan).filter((x) => x.setup === 2)) {
+      for (const f of [0, 0.5, 1]) {
+        const t = b.start + f * b.duration, st = kin.stateAt(t);
+        assert.equal(st.holder, 'quill'); assert.equal(st.setup, 2); assert.equal(st.holderOpen, 0);
+        const end = kin.centerlineAt(t, Float64Array.from([L.cutLength]))[0];
+        assert.ok(Math.abs(st.carriageX + s2.quillLength - end[0]) < 1e-6, 'carriage = tube end − quill');
+        assert.ok(st.carriageX <= st.pressureDieTravel - pd - 20 + 1e-6, 'carriage behind the pressure die');
+      }
+    }
+  });
+}

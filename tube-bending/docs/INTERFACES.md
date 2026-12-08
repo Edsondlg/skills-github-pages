@@ -124,6 +124,7 @@ Phase types, in order per bend i (zero-duration phases may be omitted):
 | `return` | `{ angle }` | die (with open clamp) rotates back angleLoad → 0; pressure die and mandrel return |
 | `unload` | `{}` | (once, last) finished part lifts +Y |
 | `transfer` | `{}` | (two setups only, between the setup-1 `unload` and the setup-2 `load`) the part is turned end for end in the air |
+| `regrip` | `{}` | (two setups without turning, `setupMode: 'regrip'`, before the first setup-2 feed) no tube motion; the collet backs off and the collet extension enters the tail |
 
 Two setups (`options.setups = 2`, `options.setupSplit = k`): bends `0..k−1` are made from the front end
 held by the collet; the part is turned and bends `nb−1 … k` are made from the other end, held by a pinza
@@ -131,6 +132,15 @@ on the straight before the formed bends (no mandrel in setup 2). Every phase car
 labels start with "Montaje 1 · " / "Montaje 2 · ". `plan.setups = [{ id, front, bends, holder: 'collet'|'clamp',
 pinzaLength?, pressureDieLength?, available? }]` (one entry for a single setup). `options.cutLength` fixes the
 blank length; the extra over the required material is split equally between both ends.
+
+Two setups without turning the part (`options.setupMode = 'regrip'`): the front end stays in front, so the
+bends of setup 1 stay ahead of the head (outside the machine) and bends `k..nb−1` follow in program order
+(same feeds, rotations and mandrel as one setup). Between them a `regrip` phase exchanges the collet for a
+collet extension (quill, Ø OD − 3 mm: it runs inside the pressure-die and wiper grooves) whose inner grip
+enters `quillGrip` mm into the tail; its length keeps the carriage ≥ 20 mm behind the pressure die
+(length − wrapped arc), the wiper holder (`tooling.wiperHolderLength`, else 1.15·wiper length) and the die
+at the end of every setup-2 bend. `plan.setups[1] = { id: 2, front, bends, holder: 'quill', mode: 'regrip',
+quillLength, quillGrip, quillOD }`; the turned mode is `mode: 'flip'`.
 
 Kinematic composition (pose M(s) of station s): at load M(s) = translate(−s, 0, 0); each phase
 left-multiplies: feed d → T(d,0,0); rotate α → RotX(α); bend θ on [s0, s0+clr·θ] with
@@ -203,7 +213,8 @@ viewer.onPick(cb /*({ s, phi, point })*/); viewer.getMachineVolumes() → [{ nam
 viewer.resize(); viewer.dispose()
 ToolState = { dieAngle, clampOpen /*0 closed..1 open*/, pressureDieOpen, pressureDieTravel, mandrelOffset,
               carriageX, colletRotation, headY, activeStack, loadOffsetY,
-              setup, holder /*'collet'|'clamp'*/, holderX, holderOpen, mandrelOut, pdLengthScale }
+              setup, holder /*'collet'|'clamp'|'quill'*/, holderX, holderOpen, mandrelOut, pdLengthScale,
+              quillLength, quillGrip /* holder 'quill': carriageX = tube end − quillLength */ }
 ```
 Kinematics (`js/kinematics-setups.js`): `buildProcessKinematics({ tube, lra, plan, OD })` — same interface, plus
-`transfer: { start, end }` and `roll` (ψ, deg) with two setups. Single setup (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.
+`transfer: { start, end }` and `roll` (ψ, deg) with two setups (turned part), `regrip: { start, end }` without turning. Single setup (`js/kinematics.js`): `buildKinematics({ lra, plan, OD })` → `{ stateAt(t) → ToolState & { phaseIndex, phase, progress, bendIndex, label }, posesAt(t, sArray, outPoses, outFormed), centerlineAt(t, sArray), interference(volumes, OD) → [{ phaseIndex, bend, volume, point }] }`.
