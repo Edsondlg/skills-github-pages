@@ -519,7 +519,7 @@ function setCamera(v) {
   if (state.kind === 'tools') {
     const L = state.tools.blank.L;
     Object.assign(views, {
-      iso: [[1000, 480, 1550], [150, 10, 0]], front: [[0, 260, 2400], [0, 40, 0]],
+      iso: [[L / 2 + 650, 420, 800], [L / 2 - 250, 20, 0]], front: [[0, 260, 2400], [0, 40, 0]],
       side: [[L / 2 + 750, 110, 120], [0, 30, 0]], close: [[L / 2 + 300, 190, 380], [L / 2 - 90, 25, 0]],
     });
   }
