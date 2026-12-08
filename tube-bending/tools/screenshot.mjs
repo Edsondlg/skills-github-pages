@@ -23,8 +23,12 @@ fs.mkdirSync(path.dirname(out), { recursive: true });
 
 const server = await startServer(0);
 const base = `http://127.0.0.1:${server.address().port}/`;
+// Chromium preinstalado: la versión del directorio cambia entre contenedores, se busca la que exista.
+const exe = fs.readdirSync('/opt/pw-browsers').filter((d) => /^chromium-\d+$/.test(d)).sort().reverse()
+  .flatMap((d) => ['chrome-linux64/chrome', 'chrome-linux/chrome'].map((f) => path.join('/opt/pw-browsers', d, f)))
+  .find((f) => fs.existsSync(f));
 const browser = await chromium.launch({
-  executablePath: '/opt/pw-browsers/chromium-1194/chrome-linux/chrome',
+  executablePath: exe,
   args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
 });
 const page = await browser.newPage({ viewport: { width: w, height: h } });
