@@ -220,3 +220,55 @@ for (const name of ['soporte_3d_hsla', 'escape_5_dobleces', 'travesano_calibre_v
     assert.ok(rms < 0.05, `vertex RMS ${rms}`);
   });
 }
+
+// Imported tooling (die CLR ≠ CAD CLR) and a user mandrel.
+test('imported tooling: die stack, wrap radius, final CLR and CAD intersection points', () => {
+  const { tube } = fx('soporte_3d_hsla'); // OD 50.8, CLR 101.6 in the CAD
+  const lra = lraFromTube(tube, { front: 'A' });
+  const tooling = { name: 'Prueba', dieClr: 100, grooveR: 25.4, dieHeight: 90, clampLength: 120, clampWidth: 60, clampHeight: 90, pressureDieLength: 400, pressureDieWidth: 55, pressureDieHeight: 90, wiperLength: 80 };
+  const plan = planProcess({ tube, lra, material, options: { tooling } });
+  assert.equal(plan.stacks.length, 1);
+  const st = plan.stacks[0];
+  near(st.clr, 100, 1e-12); near(st.bendDie.clr, 100, 1e-12); near(st.bendDie.height, 90, 0);
+  near(st.clampDie.length, 120, 0); near(st.pressureDie.length, 400, 0); near(st.wiperDie.length, 80, 0);
+  assert.equal(plan.tooling.custom, true);
+  plan.bends.forEach((pb, i) => {
+    near(pb.clrDie, 100, 1e-12);
+    near(plan.layout.bends[i].s1 - plan.layout.bends[i].s0, 100 * pb.angleLoad * DEG, 1e-9, 'wrapped on the die radius');
+    near(pb.clrAfter, 100 * pb.angleLoad / pb.angle, 1e-9);
+    near(pb.clrError, pb.clrAfter - 101.6, 1e-9);
+  });
+  const bendPh = plan.sequence.phases.filter((p) => p.type === 'bend');
+  assert.ok(bendPh.every((p) => Math.abs(p.params.clr - 100) < 1e-12), 'machine bends on the imported die');
+  // The finished part still has the CAD intersection points (feed compensation uses clrAfter − CAD clr).
+  const kin = buildKinematics({ lra, plan, OD: tube.OD });
+  const ret = plan.sequence.phases.filter((p) => p.type === 'return').pop();
+  const t = ret.start + ret.duration, L = plan.layout, nb = L.bends.length;
+  const pts = (s) => kin.centerlineAt(t, Float64Array.from(s));
+  const lines = [];
+  for (let k = 0; k <= nb; k++) {
+    const a = k === 0 ? L.frontScrap : L.bends[k - 1].s1, b = k === nb ? L.cutLength - L.tailScrap : L.bends[k].s0;
+    const [p, q] = pts([a, b]); lines.push({ p, d: q.map((v, i) => v - p[i]) });
+  }
+  const dot = (x, y) => x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+  const vtx = (l1, l2) => { const w = l1.p.map((v, i) => v - l2.p[i]); const a = dot(l1.d, l1.d), b = dot(l1.d, l2.d), c = dot(l2.d, l2.d), d = dot(l1.d, w), e = dot(l2.d, w); const den = a * c - b * b; const s1 = (b * e - c * d) / den, s2 = (a * e - b * d) / den; return l1.p.map((v, i) => (v + s1 * l1.d[i] + l2.p[i] + s2 * l2.d[i]) / 2); };
+  const [f] = pts([L.frontScrap]); const [r] = pts([L.cutLength - L.tailScrap]);
+  const sim = [f, ...lines.slice(0, nb).map((l, k) => vtx(l, lines[k + 1])), r];
+  const cad = xyzTable(tube).map((row) => [row.x, row.y, row.z]);
+  assert.ok(properRigidRms(sim, cad) < 0.05);
+});
+
+test('user mandrel: given type, balls and diameter; fit checked against the smallest ID that passes', () => {
+  const { tube } = fx('travesano_calibre_variable'); // OD 38.1, wall 2.4 at the ends, 1.2 in the middle
+  const lra = lraFromTube(tube, { front: 'A' });
+  const ok = planProcess({ tube, lra, material, options: { mandrel: { type: 'ball', balls: 3, diameter: 32 } } });
+  assert.equal(ok.mandrel.type, 'ball'); assert.equal(ok.mandrel.balls, 3); near(ok.mandrel.diameter, 32, 0);
+  near(ok.mandrel.clearance, 38.1 - 2 * 2.4 - 32, 1e-9);
+  assert.ok(!ok.warnings.some((w) => w.includes('no pasa')));
+  const big = planProcess({ tube, lra, material, options: { mandrel: { type: 'ball', balls: 3, diameter: 34 } } });
+  assert.ok(big.warnings.some((w) => w.includes('no pasa')), 'Ø34 does not pass the 33.3 mm ID of the 2.4 mm ends');
+  assert.equal(big.sequence.phases.filter((p) => p.type === 'mandrelRetract').length, lra.bends.length);
+  const none = planProcess({ tube, lra, material, options: { mandrel: { type: 'none' } } });
+  assert.equal(none.mandrel.type, 'none');
+  assert.equal(none.sequence.phases.filter((p) => p.type === 'mandrelRetract').length, 0);
+});
